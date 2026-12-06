@@ -110,6 +110,12 @@ describe('swagger specification matches the code', () => {
         expect(properties.filter(name => /[^\x20-\x7e]/.test(name))).toEqual([])
     })
 
+    test('nothing documents a trace setting: no route, and no flag in the log list or in the node statistics', () => {
+        expect(spec.paths['/logs/trace']).toBeUndefined()
+        expect(Object.keys(spec.paths['/logs'].get.responses[200].content['application/json'].schema.properties)).toEqual(['logFiles'])
+        expect(Object.keys(spec.components.schemas.NodeDetail.properties)).not.toContain('isTraceEnabled')
+    })
+
     test('names the service and the real authorization header', () => {
         expect(spec.info.title).toBe('Reflector Node Orchestrator API')
         expect(spec.components.securitySchemes.ed25519Auth.description).toBe('Header must be `<pubkey>.<hexSignature>.<nonce>`, signed with the node key.')

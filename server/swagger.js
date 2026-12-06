@@ -142,9 +142,6 @@ const globalSwaggerConfig = {
                     currentConfigHash: {
                         type: 'string'
                     },
-                    isTraceEnabled: {
-                        type: 'boolean'
-                    },
                     lastProcessedTimestamp: {
                         type: 'integer',
                         format: 'int64'

@@ -1,10 +1,7 @@
 const container = require('../../domain/container')
 const {registerRoute} = require('../route')
 const MessageTypes = require('../ws/handlers/message-types')
-const {badRequest} = require('../errors')
 const {getConnectedNode} = require('./node-relay')
-
-const traceBodyFields = new Set(['isTraceEnabled'])
 
 function getTargetNode(req) {
     let targetNode = req.pubkey
@@ -17,49 +14,6 @@ function getTargetNode(req) {
 function logRoutes(app) {
     /**
      * @openapi
-     * /logs/trace:
-     *   post:
-     *     summary: Set trace
-     *     tags:
-     *       - Logs
-     *     requestBody:
-     *       content:
-     *         application/json:
-     *           schema:
-     *             type: object
-     *             properties:
-     *               isTraceEnabled:
-     *                 type: boolean
-     *     security:
-     *       - ed25519Auth: []
-     *     responses:
-     *       200:
-     *         description: Ok
-     *         content:
-     *           application/json:
-     *             schema:
-     *               $ref: '#/components/schemas/OkResult'
-     */
-    registerRoute(app, 'logs/trace', {method: 'post'}, async (req) => {
-        const {isTraceEnabled} = req.body
-        if (typeof isTraceEnabled !== 'boolean')
-            throw badRequest('isTraceEnabled must be a boolean')
-        //a body captured from another route must not arrive here carrying extra fields
-        if (Object.keys(req.body).some(key => !traceBodyFields.has(key)))
-            throw badRequest('unexpected body field')
-        const node = getConnectedNode(getTargetNode(req))
-        //the signed payload, signature and key go along so that the node verifies them itself: the node
-        //released with this orchestrator accepts SET_TRACE only when its own key signed it and reads isTraceEnabled from
-        //the signed payload; the bare copy beside it is read only by nodes of the previous release
-        await node.send({
-            type: MessageTypes.SET_TRACE,
-            data: {isTraceEnabled, data: req.payload, signature: req.signature, pubkey: req.pubkey}
-        })
-    })
-
-
-    /**
-     * @openapi
      * /logs:
      *   get:
      *     summary: Get current node logs
@@ -69,7 +23,7 @@ function logRoutes(app) {
      *       - ed25519Auth: []
      *     responses:
      *       200:
-     *         description: Log file names and the node's trace flag
+     *         description: Log file names
      *         content:
      *           application/json:
      *             schema:
@@ -79,8 +33,6 @@ function logRoutes(app) {
      *                   type: array
      *                   items:
      *                     type: string
-     *                 isTraceEnabled:
-     *                   type: boolean
      *
      */
     registerRoute(app, 'logs', {}, async (req) => {

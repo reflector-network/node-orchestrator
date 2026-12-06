@@ -53,9 +53,9 @@ async function validateAuth(req) {
     if (method === 'GET') {
         payload = buildRouteBinding(req, nonce)
     } else if (method === 'POST' || method === 'PUT') {
-        //the body alone does not say where the request is aimed, so a signature over it can be retargeted by
-        //rewriting the query string - logs/trace?node=<other pubkey> being the concrete case. The route binding
-        //goes into the signed payload, and the middleware value wins over a body field of the same name
+        //the body alone does not say where the request is aimed. The route binding goes into the signed payload,
+        //so the signature holds for this route and this query only, and the middleware value wins over a body
+        //field of the same name
         payload = sortObjectKeys({...req.body, nonce, path: buildRouteBinding(req, nonce)})
     } else {
         throw unauthorized('Invalid request method')

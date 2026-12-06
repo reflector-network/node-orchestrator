@@ -10,7 +10,7 @@ const MessageTypes = {
     CONFIG: 3,
     CONFIG_REQUEST: 4,
     STATISTICS_REQUEST: 20,
-    SET_TRACE: 22,
+    //22 was SET_TRACE; the number is not used again
     LOGS_REQUEST: 23,
     LOG_FILE_REQUEST: 24,
     GATEWAYS_GET: 25,
