@@ -211,11 +211,11 @@ describe('http error paths', () => {
     })
 
     test('a POST refused for its signature names its route and method', async () => {
-        const res = await requestWithBody(port, 'POST', '/logs/trace', {isTraceEnabled: true},
-            {authorization: authHeader('logs/trace')})
+        const res = await requestWithBody(port, 'POST', '/gateways', {urls: []},
+            {authorization: authHeader('gateways')})
 
         expect(res.status).toBe(401)
-        expect(logger.warn).toHaveBeenCalledWith(`Refused POST /logs/trace -> 401: Unauthorized. Invalid signature (pubkey ${keypair.publicKey()})`)
+        expect(logger.warn).toHaveBeenCalledWith(`Refused POST /gateways -> 401: Unauthorized. Invalid signature (pubkey ${keypair.publicKey()})`)
     })
 
     test('a 403 from the cors whitelist is logged at warn too', async () => {
@@ -231,11 +231,11 @@ describe('http error paths', () => {
     })
 
     test('other client errors stay at debug', async () => {
-        const res = await requestWithBody(port, 'POST', '/logs/trace', {isTraceEnabled: 'yes'},
-            {authorization: postAuthHeader('logs/trace', {isTraceEnabled: 'yes'})})
+        const res = await requestWithBody(port, 'POST', '/gateways', {urls: 'yes'},
+            {authorization: postAuthHeader('gateways', {urls: 'yes'})})
 
         expect(res.status).toBe(400)
-        expect(logger.debug).toHaveBeenCalledWith('POST /logs/trace -> 400: Bad request. isTraceEnabled must be a boolean')
+        expect(logger.debug).toHaveBeenCalledWith('POST /gateways -> 400: Bad request. urls must be an array of strings')
         expect(logger.warn).not.toHaveBeenCalled()
         expect(logger.error).not.toHaveBeenCalled()
     })

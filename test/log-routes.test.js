@@ -40,6 +40,7 @@ jest.mock('../domain/container', () => ({
 jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn(), warn: jest.fn()}))
 
 const logRoutes = require('../server/routes/log-routes')
+const MessageTypes = require('../server/ws/handlers/message-types')
 
 const keypair = Keypair.random()
 let nonce = Date.now()
@@ -124,18 +125,15 @@ describe('control messages carry the operator signature', () => {
         nonce += 1
     })
 
-    test('SET_TRACE relays a payload the node can verify', async () => {
-        const body = {isTraceEnabled: true}
+    test('a trace change has no route: nothing is relayed, and message type 22 is gone', async () => {
+        const body = {isTraceEnabled: false}
         const payload = sortObjectKeys({...body, nonce, path: signedPath('logs/trace')})
         const res = await request(app, 'POST', '/logs/trace', {authorization: authHeader(payload)}, body)
 
-        expect(res.status).toBe(200)
-        expect(sent).toHaveLength(1)
-        const {data} = sent[0]
-        expect(data.isTraceEnabled).toBe(true) //legacy field for a node on the previous release
-        expect(data.pubkey).toBe(keypair.publicKey())
-        expect(data.data).toEqual({isTraceEnabled: true, nonce, path: `logs/trace?nonce=${nonce}`})
-        expect(verifyAsNode(data)).toBe(true)
+        expect(res.status).toBe(404)
+        expect(targets).toEqual([])
+        expect(sent).toEqual([])
+        expect(Object.values(MessageTypes)).not.toContain(22)
     })
 
     test('LOGS_REQUEST relays a payload the node can verify', async () => {
@@ -162,25 +160,12 @@ describe('control messages carry the operator signature', () => {
     })
 
     test('the signed payload commits to the target node', async () => {
-        const body = {isTraceEnabled: true}
-        const payload = sortObjectKeys({...body, nonce, path: signedPath('logs/trace', {node: 'GTARGET'})})
-        const res = await request(app, 'POST', '/logs/trace?node=GTARGET', {authorization: authHeader(payload)}, body)
+        const payload = signedPath('logs', {node: 'GTARGET'})
+        const res = await request(app, 'GET', '/logs?node=GTARGET', {authorization: authHeader(payload)})
 
         expect(res.status).toBe(200)
-        expect(sent[0].data.data.path).toBe(`logs/trace?node=GTARGET&nonce=${nonce}`)
+        expect(sent[0].data.data).toBe(`logs?node=GTARGET&nonce=${nonce}`)
         expect(verifyAsNode(sent[0].data)).toBe(true)
-    })
-
-    test('a trace request retargeted to another node is refused', async () => {
-        //the operator signed a toggle for GTARGET; the query string is not protected by TLS alone, so the
-        //binding inside the signed payload is what stops the request reaching GOTHER
-        const body = {isTraceEnabled: true}
-        const payload = sortObjectKeys({...body, nonce, path: signedPath('logs/trace', {node: 'GTARGET'})})
-        const res = await request(app, 'POST', '/logs/trace?node=GOTHER', {authorization: authHeader(payload)}, body)
-
-        expect(res.status).toBe(401)
-        expect(targets).toEqual([])
-        expect(sent).toEqual([])
     })
 
     test('a log download retargeted to another node is refused', async () => {
@@ -190,15 +175,6 @@ describe('control messages carry the operator signature', () => {
 
         expect(res.status).toBe(401)
         expect(targets).toEqual([])
-        expect(sent).toEqual([])
-    })
-
-    test('a non-boolean trace flag is refused before anything is sent', async () => {
-        const body = {isTraceEnabled: 'yes'}
-        const payload = sortObjectKeys({...body, nonce, path: signedPath('logs/trace')})
-        const res = await request(app, 'POST', '/logs/trace', {authorization: authHeader(payload)}, body)
-
-        expect(res.status).toBe(400)
         expect(sent).toEqual([])
     })
 })

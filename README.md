@@ -23,7 +23,7 @@ Node >= 22.12. The service reads `./home/app.config.json`, relative to the worki
 | `networks` | per-network `urls` (Soroban RPC), `horizonUrls` and `passphrase`, keyed by the network name the cluster config uses (required) |
 | `whitelist` | CORS origins; `*` allows any origin, and a request without an `Origin` header is always allowed |
 | `emailSettings` | OneSignal `apiKey`, `appId` and `from`, all three required |
-| `monitoringKey` | public key that receives monitoring email and, while it is also a node key, may read logs from any node. Nodes verify the signature on every log request and trace toggle, and accept a trace toggle only from their own key, so this key toggles tracing on its own node only |
+| `monitoringKey` | public key that receives monitoring email and, while it is also a node key, may read logs from any node. Nodes verify the signature on every log request |
 | `lokiUrl` | Loki base URL; the `/loki-proxy` mount is skipped when it is unset |
 | `lokiPushAuth` | `required` (default) or `optional`, a rollout escape hatch that accepts log pushes without a valid token |
 | `trustedProxies` | exact IP addresses of the reverse proxies in front of the service, default empty; see [WebSocket](#websocket). Boot refuses an entry that is not a single IPv4 or IPv6 address, so ranges and host names are rejected |
@@ -70,9 +70,8 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | `GET /monitoring-key` | none | the configured `monitoringKey` |
 | `GET /statistics` | none | node statistics, node domains and per-contract timelines |
 | `GET /metrics` | signed | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
-| `GET /logs` | signed | log file names and trace flag of the caller's node |
+| `GET /logs` | signed | log file names of the caller's node |
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile}`. The node sends the whole file in one WebSocket frame, capped at 4 MiB, which covers the node's 2 MiB rotated logs with room for JSON escaping. A larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
-| `POST /logs/trace` | signed | body `{isTraceEnabled}` and nothing else |
 | `GET /settings/node`, `POST /settings/node` | signed | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls` and an optional `challenge`, nothing else |
 | `POST /validate-gateways` | signed | body `{urls, validationKey}`, at most 20 URLs |
@@ -81,7 +80,7 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | `/api-docs` | none | Swagger UI; mounted only when `NODE_ENV=development` (`npm run dev`) or `ENABLE_SWAGGER=true`, so any other launch leaves it out |
 
 The `monitoringKey`, when it is also a node key, can add `?node=<pubkey>` to the `/logs` routes to target another node.
-The routes relayed to a node (`/logs`, `/logs/:logname`, `/logs/trace` and `/gateways`) answer 404 when the target is
+The routes relayed to a node (`/logs`, `/logs/:logname` and `/gateways`) answer 404 when the target is
 not a node, 503 when it is a node without a connection, 502 when the node refuses the request (with the node's reason,
 cut to 512 characters) or its connection closes before it answers, and 504 when it does not answer within 5 s.
 Every route in the table except `/loki-proxy` and `/api-docs` goes through the CORS whitelist, the unauthenticated
@@ -137,13 +136,12 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   one route or aimed at one node does not verify on another. The HTTP method is not signed, but a `GET` payload is a
   string and a `POST` payload an object, so one cannot pass for the other. Nonces are consumed atomically, and only
   after the signature has verified.
-- **Control messages carry the operator's signature.** `SET_TRACE`, `LOGS_REQUEST` and `LOG_FILE_REQUEST` relay the
+- **Control messages carry the operator's signature.** `LOGS_REQUEST` and `LOG_FILE_REQUEST` relay the
   caller's signed payload, signature and public key to the node unchanged, as `GATEWAYS_GET` and `GATEWAYS_POST` relay
-  theirs, and the node verifies all five. For the three log and trace messages it checks the signature over exactly the
+  theirs, and the node verifies all four. For the two log messages it checks the signature over exactly the
   payload this service verified, that the signer is a cluster node key, that the nonce moves forward per message type
   and signer, and the target: a request without a `node` parameter must be signed by the node's own key, and one with
-  it must name that node. A log file name must equal the one inside the signed route, and `SET_TRACE` is accepted only
-  from the node's own key.
+  it must name that node. A log file name must equal the one inside the signed route.
 - `STATISTICS_REQUEST` is not signed: it has no operator behind it. The response feeds the unauthenticated
   `GET /statistics`, apart from the gateway metrics, which are stored and served by the signed `GET /metrics`. The
   node trusts whatever answers on its configured `orchestratorUrl`; with an `https` or `wss` URL, TLS is what

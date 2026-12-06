@@ -41,7 +41,6 @@ jest.mock('../domain/container', () => ({
 }))
 jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn(), warn: jest.fn()}))
 
-const logRoutes = require('../server/routes/log-routes')
 const settingsRoutes = require('../server/routes/node-settings-routes')
 
 const keypair = Keypair.random()
@@ -62,7 +61,6 @@ function startApp() {
     return new Promise(resolve => {
         const app = express()
         app.use(express.json())
-        logRoutes(app)
         settingsRoutes(app)
         //eslint-disable-next-line no-unused-vars
         app.use((err, req, res, next) => res.status(err.code || 500).json({error: err.message}))
@@ -70,11 +68,10 @@ function startApp() {
     })
 }
 
-function post(server, path, body) {
+function post(server, path, body, routeBinding = path.substring(1) + '?' + new URLSearchParams(sortObjectKeys({nonce})).toString()) {
     return new Promise((resolve, reject) => {
         const payload = JSON.stringify(body)
         //a POST signature covers the route binding as well as the body, so that it cannot be retargeted
-        const routeBinding = path.substring(1) + '?' + new URLSearchParams(sortObjectKeys({nonce})).toString()
         const headers = {
             authorization: authHeader(sortObjectKeys({...body, nonce, path: routeBinding})),
             'content-type': 'application/json',
@@ -133,20 +130,15 @@ describe('forwarding routes check their body shape', () => {
         })
     })
 
-    test('POST /logs/trace refuses a body carrying anything besides the trace flag', async () => {
-        const res = await post(app, '/logs/trace', {isTraceEnabled: true, urls: ['http://gateway.example.com']})
+    test('a POST signature covers the query: the same body is refused under another query and passes under its own', async () => {
+        const body = {urls: ['https://gateway.example.com'], challenge: 'c1'}
+        const signedFor = 'gateways?' + new URLSearchParams(sortObjectKeys({node: 'GTARGET', nonce})).toString()
 
-        expect(res.status).toBe(400)
-        expect(JSON.parse(res.body).error).toContain('unexpected body field')
+        expect((await post(app, '/gateways?node=GOTHER', body, signedFor)).status).toBe(401)
         expect(sent).toEqual([])
-    })
 
-    test('POST /logs/trace still forwards the trace flag on its own', async () => {
-        const res = await post(app, '/logs/trace', {isTraceEnabled: true})
-
-        expect(res.status).toBe(200)
-        expect(sent).toHaveLength(1)
-        expect(sent[0].data.isTraceEnabled).toBe(true)
+        expect((await post(app, '/gateways?node=GTARGET', body, signedFor)).status).toBe(200)
+        expect(sent[0].data.data.path).toBe(`gateways?node=GTARGET&nonce=${nonce}`)
     })
 
     test('POST /validate-gateways refuses a body without the validation key', async () => {
