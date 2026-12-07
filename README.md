@@ -64,7 +64,7 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | Route | Auth | Notes |
 | --- | --- | --- |
 | `GET /config` | optional | anonymous: the current config without `clusterSecret` and node URLs; signed: current and pending envelopes in full, with hashes |
-| `POST /config` | signed | propose a configuration, or vote on the pending one |
+| `POST /config` | signed | propose a configuration, vote on the pending one, or approve the applied one. A request may carry the `id` of the config it votes on, and a vote on a config that is no longer the current one or the open proposal is refused (400) |
 | `GET /config/history` | signed | full envelopes, newest first; `status` must be one of `voting`, `pending`, `applied`, `rejected`, `replaced`, `initiator` a valid public key; `page` is at least 1, `pageSize` is clamped to 1-100 (default 10) |
 | `GET /nodes` | none | public keys of the current nodes (`defaultNodes` before the first configuration) |
 | `GET /monitoring-key` | none | the configured `monitoringKey` |
@@ -163,7 +163,9 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   any round that would not end 61 s before it. An update that allows early submission executes before its timestamp
   once every node has signed it, but never before its signed `minDate`, the same check nodes make. The first configuration is applied as
   soon as it reaches a majority. For an update that needs a transaction, the orchestrator derives the hash the cluster
-  submits and polls Soroban RPC for it.
+  submits and polls Soroban RPC for it. An update still pending after its timestamp is a cluster issue, and so is one
+  still pending while it can execute before its timestamp. The issue is mailed with the timestamp and the expiration
+  date once it has stood for 30 minutes, and at most every 6 hours while it stands.
 - **A proposal is built before it is accepted.** A new proposal that calls a contract is built once, from the system
   account's current sequence, as the first attempt at its switch time would be. Building simulates the call, so a
   proposal the contracts refuse is refused with the simulation error (400). A check that cannot run - Soroban RPC does
@@ -175,6 +177,12 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   tick when it allows early submission), and from 15 s before such a tick until its round is over, 61 s after it, a
   changed vote is refused: the nodes may already hold a signed transaction that would land after the update was
   dropped. A new vote is accepted at any time.
+  On the applied configuration an operator can add an approval at any time, also after having rejected it; a rejection,
+  and any change to an approval, are refused. After an accepted approval the configuration is sent to the nodes again,
+  and a node takes a configuration only with its own operator's approval.
+  A vote may name the config it is on with the `id` that `GET /config` returned: a vote that names a config which is no
+  longer the current one or the open proposal is refused and opens no proposal, and one whose config and timestamp
+  differ from those of the config it names is refused as well.
 - **Statistics.** Nodes are polled 10 s after start, then 60 s after each round ends. Gateway metrics are stored per
   round and deleted after 7 days.
 - **Landed transactions.** Horizon is scanned ledger by ledger, 10 s after each scan ends; only transactions Horizon

@@ -15,6 +15,7 @@ function escapeHtml(s) {
 const throttleHoursByType = {
     NODE_UNAVAILABLE: 6,
     NO_MAJORITY: 6,
+    CONFIG_NOT_APPROVED: 6,
     WRONG_CONFIG: 6,
     WRONG_PENDING_CONFIG: 6,
     CONNECTION_ISSUES: 24,
@@ -29,6 +30,10 @@ const throttleHoursByType = {
 const minAgeMsByType = {
     NODE_UNAVAILABLE: hoursToMs(1),
     NO_MAJORITY: hoursToMs(0.1),
+    //an approved update is tried every 2 minutes from its switch time, or from the moment it can be applied early; one
+    //that changes the code of several contracts takes a round for each of them
+    CLUSTER_UPDATE_ISSUE: hoursToMs(0.5),
+    CONFIG_NOT_APPROVED: hoursToMs(0.1),
     WRONG_CONFIG: hoursToMs(0.1),
     WRONG_PENDING_CONFIG: hoursToMs(0.1)
 }

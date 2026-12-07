@@ -84,7 +84,9 @@ function configRoutes(app) {
      * @openapi
      * /config:
      *   post:
-     *     summary: Create new config proposal or vote for existing one
+     *     summary: Create a config proposal, vote on the open one, or approve the applied one
+     *     description: A request may carry the `id` of the config it votes on, as GET /config returned it; a vote on a
+     *       config that is no longer the current one or the open proposal is refused with 400.
      *     tags:
      *       - Config
      *     requestBody:
@@ -101,6 +103,13 @@ function configRoutes(app) {
      *           application/json:
      *             schema:
      *               $ref: '#/components/schemas/Config'
+     *       400:
+     *         description: The request is refused, for example a vote on a config that is no longer the current one or
+     *           the open proposal, or one whose content differs from the config its id names
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/ErrorResult'
      *       404:
      *         description: Config not found
      */

@@ -392,7 +392,8 @@ describe('shared envelope verifier', () => {
         const {configManager, config} = await cluster(nodeKps)
         const proposed = changedConfig(config)
         const envelope = getSignedEnvelope(proposed, a)
-        envelope.signatures[0].signature = envelope.signatures[0].signature.replace(/^../, 'ff')
+        const s = envelope.signatures[0].signature
+        envelope.signatures[0].signature = (s.startsWith('ff') ? '00' : 'ff') + s.slice(2)
 
         await expect(submit(configManager, envelope)).rejects.toThrow('Invalid signature')
     })
@@ -485,11 +486,12 @@ describe('pending config reschedule does not overflow setTimeout', () => {
 })
 
 describe('per-hash update confirmation', () => {
-    test('each recorded transaction hash is confirmed on its own, never the joined string', async () => {
+    test('each transaction hash the orchestrator recorded is confirmed on its own, never the joined string', async () => {
         const nodeKps = getNodeKeypairs(3)
         const [a, b] = nodeKps
         const config = buildConfig(nodeKps)
         const proposed = changedConfig(config)
+        const switchTime = 1800000000000 //on the two-minute grid
         const docs = [
             makeDoc({id: 'applied-1', config, signatures: [acceptedSignature(a), acceptedSignature(b)], status: 'applied', updatedAt: 1000}),
             makeDoc({
@@ -497,20 +499,37 @@ describe('per-hash update confirmation', () => {
                 config: proposed,
                 signatures: [acceptedSignature(a), acceptedSignature(b)],
                 status: 'pending',
-                timestamp: 1000, //update time already reached
+                timestamp: switchTime,
                 updatedAt: 2000,
-                txHash: 'hash-one,hash-two',
-                hasMoreTxns: false,
                 isBlockchainUpdate: true //the chain path is what calls getUpdateTx
             })
         ]
-        const {model, rpcHelper} = await loadConfigManager({docs, nodeKps})
+        const {model, rpcHelper, blockchainDataProvider} = await loadConfigManager({docs, nodeKps, now: switchTime - 1000})
+        //an update of two transactions: the first lands and asks for another, then the second lands
+        const maxTime = () => Math.floor(Date.now() / 1000) + 60
+        blockchainDataProvider.getUpdateTxHash
+            .mockImplementationOnce(() => Promise.resolve({hash: 'hash-one', maxTime: maxTime(), hasMoreTxns: true}))
+            .mockImplementationOnce(() => Promise.resolve({hash: 'hash-two', maxTime: maxTime(), hasMoreTxns: false}))
+        //the first write of the applied status fails, so the next pass confirms the hashes it recorded instead of
+        //deriving them again
+        const {findByIdAndUpdate} = model
+        let writeFailed = false
+        model.findByIdAndUpdate = (id, update) => {
+            if (!writeFailed && update.status === 'applied') {
+                writeFailed = true
+                throw new Error('write failed')
+            }
+            return findByIdAndUpdate(id, update)
+        }
 
-        await jest.advanceTimersByTimeAsync(1000)
+        //the first pass runs at the switch time and the second right after it; the third runs at the next sync tick
+        await jest.advanceTimersByTimeAsync(1000 + 2 * 60 * 1000)
 
-        //one lookup per hash, each with its own value, never one of the whole comma-joined string
-        expect(rpcHelper.getUpdateTx.mock.calls.map(call => call[0])).toEqual(['hash-one', 'hash-two'])
-        expect(model.__get('pending-1').status).toBe('applied')
+        expect(writeFailed).toBe(true)
+        expect(blockchainDataProvider.getUpdateTxHash).toHaveBeenCalledTimes(2)
+        //each hash polled once as it landed, then looked up once more on its own, never as the comma-joined string
+        expect(rpcHelper.getUpdateTx.mock.calls.map(call => call[0])).toEqual(['hash-one', 'hash-two', 'hash-one', 'hash-two'])
+        expect(model.__get('pending-1')).toMatchObject({status: 'applied', txHash: 'hash-one,hash-two'})
     })
 })
 
@@ -806,5 +825,298 @@ describe('a switch at expiry is refused', () => {
         await submit(configManager, getSignedEnvelope(proposed, b, {expirationDate: expiry}))
         expect(model.__get(id).status).toBe('pending')
         expect(model.__get(id).timestamp).toBe(expiry - 2 * minute)
+    })
+})
+
+describe('approval on the applied config', () => {
+    const applied = {timestamp: 1_700_000_000_000}
+
+    /**
+     * A cluster of three on a config that a and b approved; c either never voted or rejected it
+     * @param {boolean} cRejected - whether the stored config carries a rejection by c
+     * @returns {Promise<object>} the loaded manager, its collaborators, the keys and the config
+     */
+    async function appliedCluster(cRejected) {
+        const nodeKps = getNodeKeypairs(3)
+        const [a, b, c] = nodeKps
+        const config = buildConfig(nodeKps)
+        const signatures = [acceptedSignature(a), acceptedSignature(b)]
+        if (cRejected)
+            signatures.push(rejectedSignature(c))
+        const loaded = await loadConfigManager({
+            docs: [makeDoc({id: 'applied-1', config, signatures, status: 'applied', ...applied})],
+            nodeKps
+        })
+        return {...loaded, nodeKps, config}
+    }
+
+    test.each([
+        ['who never voted adds an approval', false],
+        ['who rejected it changes to an approval', true]
+    ])('an operator %s, and the nodes get the config again', async (_, cRejected) => {
+        const {configManager, model, notificationProvider, MessageTypes, nodeKps, config} = await appliedCluster(cRejected)
+        const pubkeys = nodeKps.map(kp => kp.publicKey())
+        expect(configManager.getConfigMessage().data.currentConfig.signatures.map(s => s.pubkey)).toEqual(pubkeys.slice(0, 2))
+
+        await submit(configManager, getSignedEnvelope(config, nodeKps[2], applied))
+        await jest.advanceTimersByTimeAsync(1000) //updateItems waits one second before notifying
+
+        const stored = model.__get('applied-1')
+        expect(stored.status).toBe('applied')
+        expect(stored.signatures).toHaveLength(3)
+        expect(stored.signatures[2]).toMatchObject({pubkey: pubkeys[2], rejected: false})
+        const configMessages = notificationProvider.notify.mock.calls.map(call => call[0]).filter(m => m.type === MessageTypes.CONFIG)
+        expect(configMessages).toHaveLength(1)
+        expect(configMessages[0].data.currentConfig.signatures.map(s => s.pubkey)).toEqual(pubkeys)
+        expect(configMessages[0].data.pendingConfig).toBeUndefined()
+    })
+
+    test('a rejection of the applied config is refused, from an operator who never voted and from one who approved', async () => {
+        const {configManager, model, nodeKps, config} = await appliedCluster(false)
+        const [a, , c] = nodeKps
+        for (const kp of [c, a])
+            await expect(submit(configManager, getSignedEnvelope(config, kp, {...applied, rejected: true})))
+                .rejects.toThrow('Rejected signature cannot be used to modify config in status applied')
+        expect(model.__get('applied-1').signatures).toHaveLength(2)
+    })
+
+    test('an operator who rejected the applied config cannot reject it again, and the stored rejection stays', async () => {
+        const {configManager, model, nodeKps, config} = await appliedCluster(true)
+        const [, , c] = nodeKps
+        await expect(submit(configManager, getSignedEnvelope(config, c, {...applied, rejected: true})))
+            .rejects.toThrow('Rejected signature cannot be used to modify config in status applied')
+        const stored = model.__get('applied-1')
+        expect(stored.signatures).toHaveLength(3)
+        expect(stored.signatures[2]).toMatchObject({pubkey: c.publicKey(), rejected: true, nonce: 1})
+    })
+
+    test('an approval of the applied config cannot be replaced by another approval', async () => {
+        const {configManager, model, nodeKps, config} = await appliedCluster(true)
+        const [a, , c] = nodeKps
+        await expect(submit(configManager, getSignedEnvelope(config, a, applied)))
+            .rejects.toThrow('Signature cannot be modified for this config in status applied')
+        //c's change to an approval is accepted once; after it c holds an approval too
+        await submit(configManager, getSignedEnvelope(config, c, applied))
+        await expect(submit(configManager, getSignedEnvelope(config, c, applied)))
+            .rejects.toThrow('Signature cannot be modified for this config in status applied')
+        expect(model.__get('applied-1').signatures.map(s => s.rejected)).toEqual([false, false, false])
+    })
+
+    test('approving the applied config leaves an update that is open for votes as it is', async () => {
+        const {configManager, model, nodeKps, config} = await appliedCluster(true)
+        const [a, , c] = nodeKps
+        await submit(configManager, getSignedEnvelope(changedConfig(config), a))
+        const pending = configManager.getCurrentConfigs().pendingConfig.config
+        expect(pending.status).toBe('voting')
+
+        await submit(configManager, getSignedEnvelope(config, c, applied))
+
+        expect(model.__get('applied-1').signatures[2]).toMatchObject({pubkey: c.publicKey(), rejected: false})
+        expect(model.__get(pending.id).status).toBe('voting')
+        expect(model.__get(pending.id).signatures).toHaveLength(1)
+    })
+})
+
+//a request may name the config it votes on with the id GET /config returned, so a vote cast on a page that still shows
+//a config which has since been replaced or withdrawn is refused instead of being taken for a new proposal
+describe('a vote names the config it is on', () => {
+    const grid = 1800000000000 //on the two-minute grid
+    const noLongerOpen = 'This config is no longer open for votes. Reload the page.'
+    const otherContent = 'The posted config does not match the config this id names. Reload the page.'
+
+    /**
+     * A cluster of three on config X, which a and b approved; the clock starts half a minute past a grid tick
+     * @returns {Promise<object>} the loaded manager, its collaborators, the keys and X
+     */
+    async function cluster() {
+        const nodeKps = getNodeKeypairs(3)
+        const [a, b] = nodeKps
+        const x = buildConfig(nodeKps)
+        const loaded = await loadConfigManager({
+            docs: [makeDoc({
+                id: 'config-x',
+                config: x,
+                signatures: [acceptedSignature(a), acceptedSignature(b)],
+                status: 'applied',
+                timestamp: 1_700_000_000_000
+            })],
+            nodeKps,
+            now: grid + 30 * 1000
+        })
+        return {...loaded, nodeKps, x}
+    }
+
+    /**
+     * The body the dashboard posts to approve the current config: these five fields of the envelope GET /config
+     * returned, and one new signature
+     * @param {object} shown - the current config's envelope as GET /config returned it
+     * @param {Keypair} kp - approving operator
+     * @returns {object}
+     */
+    function approvalBody(shown, kp) {
+        const {config, timestamp, expirationDate, id} = shown
+        const {signatures} = getSignedEnvelope(config, kp, {timestamp, expirationDate})
+        return {config, timestamp, expirationDate, signatures, id}
+    }
+
+    /**
+     * Runs a pending update to its switch time, where it is applied
+     * @param {object} configManager - config manager under test
+     * @returns {Promise<void>}
+     */
+    async function runToSwitch(configManager) {
+        const {timestamp} = configManager.getCurrentConfigs().pendingConfig.config
+        await jest.advanceTimersByTimeAsync(timestamp - Date.now())
+    }
+
+    test('an approval that names a config which has been replaced is refused and opens nothing', async () => {
+        const {configManager, model, nodeKps: [a, b, c], x} = await cluster()
+        //c's page shows X and stays open while Y replaces it
+        const shown = configManager.getCurrentConfigs().currentConfig.config
+        const y = changedConfig(x)
+        await submit(configManager, getSignedEnvelope(y, a))
+        await submit(configManager, getSignedEnvelope(y, b))
+        const {id: yId} = configManager.getCurrentConfigs().pendingConfig.config
+        await runToSwitch(configManager)
+        expect(configManager.getCurrentConfigs().currentConfig.config.id).toBe(yId)
+        const documents = model.__all().length
+
+        await expect(submit(configManager, approvalBody(shown, c))).rejects.toThrow(noLongerOpen)
+
+        expect(model.__all()).toHaveLength(documents)
+        expect(configManager.getCurrentConfigs().currentConfig.config.id).toBe(yId)
+        expect(configManager.getCurrentConfigs().pendingConfig).toBeNull()
+        expect(model.__get('config-x')).toMatchObject({status: 'replaced', signatures: [{pubkey: a.publicKey()}, {pubkey: b.publicKey()}]})
+        expect(model.__get(yId).status).toBe('applied')
+    })
+
+    test('an approval that names the current config is accepted', async () => {
+        const {configManager, model, nodeKps: [, , c]} = await cluster()
+        const body = approvalBody(configManager.getCurrentConfigs().currentConfig.config, c)
+        //exactly the fields the dashboard posts for the current config
+        expect(Object.keys(body).sort()).toEqual(['config', 'expirationDate', 'id', 'signatures', 'timestamp'])
+
+        await submit(configManager, body)
+
+        const stored = model.__get('config-x')
+        expect(stored.status).toBe('applied')
+        expect(stored.signatures).toHaveLength(3)
+        expect(stored.signatures[2]).toMatchObject({pubkey: c.publicKey(), rejected: false})
+        expect(model.__all()).toHaveLength(1)
+    })
+
+    test('a vote that names the open proposal is accepted', async () => {
+        const {configManager, model, nodeKps: [a, b], x} = await cluster()
+        const y = changedConfig(x)
+        await submit(configManager, getSignedEnvelope(y, a))
+        const shown = configManager.getCurrentConfigs().pendingConfig.config
+
+        await submit(configManager, {
+            ...getSignedEnvelope(y, b, {timestamp: shown.timestamp, expirationDate: shown.expirationDate}),
+            id: shown.id
+        })
+
+        const stored = model.__get(shown.id)
+        expect(stored.status).toBe('pending')
+        expect(stored.signatures.map(s => s.pubkey)).toEqual([a.publicKey(), b.publicKey()])
+        expect(model.__all()).toHaveLength(2)
+    })
+
+    test('an id with another config\'s content is refused', async () => {
+        const {configManager, model, nodeKps: [a, , c], x} = await cluster()
+        const y = changedConfig(x)
+        await submit(configManager, getSignedEnvelope(y, a))
+        const {id: yId} = configManager.getCurrentConfigs().pendingConfig.config
+
+        //X's content under Y's id, and Y's content under X's id
+        await expect(submit(configManager, {...getSignedEnvelope(x, c, {timestamp: 1_700_000_000_000}), id: yId}))
+            .rejects.toThrow(otherContent)
+        await expect(submit(configManager, {...getSignedEnvelope(y, c), id: 'config-x'}))
+            .rejects.toThrow(otherContent)
+
+        expect(model.__all()).toHaveLength(2)
+        expect(model.__get('config-x').signatures).toHaveLength(2)
+        expect(model.__get(yId)).toMatchObject({status: 'voting', signatures: [{pubkey: a.publicKey()}]})
+    })
+
+    test('a txHash in the request is not stored', async () => {
+        const {configManager, model, rpcHelper, blockchainDataProvider, nodeKps: [a, b], x} = await cluster()
+        const posted = 'ab'.repeat(32)
+        const derived = 'cd'.repeat(32)
+        blockchainDataProvider.getUpdateTxHash.mockImplementation(() =>
+            Promise.resolve({hash: derived, maxTime: Math.floor(Date.now() / 1000) + 60, hasMoreTxns: false}))
+        const y = changedConfig(x)
+
+        await submit(configManager, {...getSignedEnvelope(y, a), txHash: posted})
+        const {id} = configManager.getCurrentConfigs().pendingConfig.config
+        expect(model.__get(id).txHash).toBeNull()
+
+        await submit(configManager, getSignedEnvelope(y, b))
+        await runToSwitch(configManager)
+
+        //the orchestrator derives the update transaction and waits for it instead of looking the posted hash up
+        expect(blockchainDataProvider.getUpdateTxHash).toHaveBeenCalled()
+        expect(rpcHelper.getUpdateTx.mock.calls.map(call => call[0])).not.toContain(posted)
+        expect(model.__get(id)).toMatchObject({status: 'applied', txHash: derived})
+    })
+})
+
+//The orchestrator stores a transaction hash only with the applied status, so one found on an open proposal came from a
+//request made while requests could still set it
+describe('a transaction hash stored on an open proposal is not loaded', () => {
+    const path = require('path')
+    const switchTime = 1800000000000 //on the two-minute grid
+    const stored = 'ab'.repeat(32)
+
+    /**
+     * Loads a cluster whose open proposal was stored with a transaction hash
+     * @param {string} status - status of the stored proposal
+     * @returns {Promise<object>} the loaded manager, its collaborators and the logger
+     */
+    async function loadWithStoredHash(status) {
+        const nodeKps = getNodeKeypairs(3)
+        const [a, b] = nodeKps
+        const config = buildConfig(nodeKps)
+        const signatures = status === 'pending' ? [acceptedSignature(a), acceptedSignature(b)] : [acceptedSignature(a)]
+        const docs = [
+            makeDoc({id: 'applied-1', config, signatures: [acceptedSignature(a), acceptedSignature(b)], status: 'applied', updatedAt: 1000}),
+            makeDoc({
+                id: 'proposal-1',
+                config: changedConfig(config),
+                signatures,
+                status,
+                timestamp: status === 'pending' ? switchTime : 0,
+                updatedAt: 2000,
+                txHash: stored,
+                isBlockchainUpdate: true
+            })
+        ]
+        const loaded = await loadConfigManager({docs, nodeKps, now: switchTime - 90_000})
+        //the harness mocks the logger; after its resetModules the require returns the mock config-manager holds
+        const logger = require(path.resolve(__dirname, '..', 'logger.js'))
+        return {...loaded, logger}
+    }
+
+    const warningsNaming = (logger, id) => logger.warn.mock.calls.filter(([message]) => String(message).includes(id))
+
+    test('a pending proposal stored with a txHash is loaded without it, and its update transaction is derived', async () => {
+        const {configManager, model, rpcHelper, blockchainDataProvider, logger} = await loadWithStoredHash('pending')
+        expect(configManager.getCurrentConfigs().pendingConfig.config.txHash).toBeNull()
+        expect(warningsNaming(logger, 'proposal-1')).toHaveLength(1)
+
+        const derived = 'cd'.repeat(32)
+        blockchainDataProvider.getUpdateTxHash.mockImplementation(() =>
+            Promise.resolve({hash: derived, maxTime: Math.floor(Date.now() / 1000) + 60, hasMoreTxns: false}))
+        await jest.advanceTimersByTimeAsync(90_000)
+
+        expect(blockchainDataProvider.getUpdateTxHash).toHaveBeenCalledTimes(1)
+        expect(rpcHelper.getUpdateTx.mock.calls.map(call => call[0])).toEqual([derived])
+        expect(model.__get('proposal-1')).toMatchObject({status: 'applied', txHash: derived})
+    })
+
+    test('a voting proposal stored with a txHash is loaded without it', async () => {
+        const {configManager, logger} = await loadWithStoredHash('voting')
+        expect(configManager.getCurrentConfigs().pendingConfig.config).toMatchObject({status: 'voting', txHash: null})
+        expect(warningsNaming(logger, 'proposal-1')).toHaveLength(1)
     })
 })

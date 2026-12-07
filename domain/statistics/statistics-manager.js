@@ -1,5 +1,5 @@
 /*eslint-disable guard-for-in */
-const {hasMajority, ContractTypes} = require('@reflector/reflector-shared')
+const {hasMajority, ContractTypes, areAllSignaturesPresent} = require('@reflector/reflector-shared')
 const {BSON} = require('mongoose').mongo
 const logger = require('../../logger')
 const MessageTypes = require('../../server/ws/handlers/message-types')
@@ -12,6 +12,7 @@ const issueTypes = {
     CONNECTION_ISSUES: 'CONNECTION_ISSUES',
     TIME_SHIFT: 'TIME_SHIFT',
     NODE_UNAVAILABLE: 'NODE_UNAVAILABLE',
+    CONFIG_NOT_APPROVED: 'CONFIG_NOT_APPROVED',
     WRONG_CONFIG: 'WRONG_CONFIG',
     WRONG_PENDING_CONFIG: 'WRONG_PENDING_CONFIG',
     PRICE_UPDATE_ISSUE: 'PRICE_UPDATE_ISSUE',
@@ -147,6 +148,60 @@ function oracleIssueDedupKey(oracleId, type) {
     return 'oracle:' + oracleId + ':' + type
 }
 
+/**
+ * @param {object} entry - a config as getCurrentConfigs() returns it, with the envelope's signatures in entry.config
+ * @param {string} pubkey - the node's key
+ * @returns {boolean} true when the node's operator signed the config and did not reject it
+ */
+function isApprovedBy(entry, pubkey) {
+    return (entry.config?.signatures || []).some(signature => signature.pubkey === pubkey && signature.rejected !== true)
+}
+
+/**
+ * @param {any} timestamp - time in milliseconds
+ * @returns {string} the time in UTC to the minute, or the value as it is when it is no time: this runs inside the
+ * shared statistics round, which a date that cannot be printed must not end
+ */
+function formatUtcMinute(timestamp) {
+    const date = new Date(Number(timestamp))
+    if (Number.isNaN(date.getTime()))
+        return String(timestamp)
+    return date.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+}
+
+/**
+ * Whether the cluster already tries an update before its switch time: the update allows early submission, the minimum
+ * date its operators signed has come and every node that stays in the cluster has signed. It is the rule
+ * processPendingConfig and the nodes' ClusterRunner apply on their tick; the clock stands in for the tick here, so this
+ * can be true one tick before the first round
+ * @param {object} update - the pending update as getCurrentConfigs() returns it
+ * @param {object} [current] - the current config in the same form
+ * @param {number} now - milliseconds
+ * @returns {boolean}
+ */
+function isTriedEarly(update, current, now) {
+    if (!update.allowEarlySubmission || !current)
+        return false
+    const {minDate, nodes} = update.config
+    if (minDate && now < minDate)
+        return false
+    return areAllSignaturesPresent(Object.keys(current.config.nodes || {}), Object.keys(nodes || {}), update.signatures || [])
+}
+
+/**
+ * @param {object} update - the pending update as getCurrentConfigs() returns it
+ * @param {boolean} early - true while the switch time is still ahead and the update is tried early
+ * @returns {string} the text of the issue an approved update raises while the cluster tries it and it is not applied
+ */
+function getUpdateNotAppliedMessage(update, early) {
+    const scheduled = formatUtcMinute(update.timestamp)
+    return (early
+        ? `The update scheduled for ${scheduled} allows early submission and has every signature it needs, and it is still not applied. `
+        : `The approved update scheduled for ${scheduled} is still not applied. `)
+        + `The cluster tries it again every 2 minutes until it expires at ${formatUtcMinute(update.expirationDate)}. `
+        + 'Check that the nodes of the operators who approved it are online: a node takes part only with its operator\'s approval.'
+}
+
 function collectIssues(nodeStatistics, configData) {
     const now = Date.now()
     const nodeIssues = {}
@@ -165,12 +220,17 @@ function collectIssues(nodeStatistics, configData) {
             perNode[issueTypes.TIME_SHIFT] = new IssueRecord(issueTypes.TIME_SHIFT, `${stats.timeshift}ms timeshift detected. Please, check time on your machine, or the internet connection.`, now)
         }
         if (configData.currentConfig && configData.currentConfig.hash !== stats.currentConfigHash) {
-            perNode[issueTypes.WRONG_CONFIG] = new IssueRecord(issueTypes.WRONG_CONFIG, 'Node has wrong config. Please, check that you\'ve signed the current config, or restart the node server', now)
+            if (isApprovedBy(configData.currentConfig, pubkey)) {
+                perNode[issueTypes.WRONG_CONFIG] = new IssueRecord(issueTypes.WRONG_CONFIG, 'Node does not run the current config although you approved it. Check the node log: it says why the node refused the config.', now)
+            } else {
+                perNode[issueTypes.CONFIG_NOT_APPROVED] = new IssueRecord(issueTypes.CONFIG_NOT_APPROVED, 'Node does not run the current config. Approve the current config in the dashboard; the node takes it only with your approval.', now)
+            }
         }
         if (configData.pendingConfig
-            && configData.pendingConfig.status === ConfigStatus.PENDING
-            && configData.pendingConfig.hash !== stats.pendingConfigHash) {
-            perNode[issueTypes.WRONG_PENDING_CONFIG] = new IssueRecord(issueTypes.WRONG_PENDING_CONFIG, 'Node has wrong pending config. Please, restart the node server for sync.', now)
+            && configData.pendingConfig.config?.status === ConfigStatus.PENDING
+            && configData.pendingConfig.hash !== stats.pendingConfigHash
+            && isApprovedBy(configData.pendingConfig, pubkey)) {
+            perNode[issueTypes.WRONG_PENDING_CONFIG] = new IssueRecord(issueTypes.WRONG_PENDING_CONFIG, 'Node does not hold the pending update although you approved it. Check the node log: it says why the node did not schedule the update.', now)
         }
         for (const {lastOracleTimestamp, oracleId} of Object.values(stats.oracleStatistics)) {
             if (!isPlausibleOracleTimestamp(lastOracleTimestamp, now))
@@ -205,8 +265,20 @@ function collectIssues(nodeStatistics, configData) {
     }
 
     const clusterIssues = {}
-    if (configData.pendingConfig && now - configData.pendingConfig.timestamp > 1000 * 60 * 10) {
-        clusterIssues[issueTypes.CLUSTER_UPDATE_ISSUE] = new IssueRecord(issueTypes.CLUSTER_UPDATE_ISSUE, 'Cluster update issue.', now)
+    //An approved update is applied in the round of its switch time, or in an earlier one when it is tried early. Still
+    //pending once the cluster tries it, it has not landed; the issue stands from then on and is mailed only after it
+    //has stood for a while (notifications-manager), which gives an update of several transactions its rounds. A
+    //proposal in voting is not tried
+    const update = configData.pendingConfig?.config
+    if (update?.status === ConfigStatus.PENDING) {
+        const late = now > update.timestamp
+        if (late || isTriedEarly(update, configData.currentConfig?.config, now)) {
+            clusterIssues[issueTypes.CLUSTER_UPDATE_ISSUE] = new IssueRecord(
+                issueTypes.CLUSTER_UPDATE_ISSUE,
+                getUpdateNotAppliedMessage(update, !late),
+                now
+            )
+        }
     }
     return {nodeIssues, clusterIssues, oracleIssues}
 }
@@ -447,4 +519,5 @@ class StatisticsManager {
 
 module.exports = StatisticsManager
 module.exports.normalizeNodeStatistics = normalizeNodeStatistics
+module.exports.collectIssues = collectIssues
 module.exports.isStorableGatewaysMetrics = isStorableGatewaysMetrics

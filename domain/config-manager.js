@@ -136,6 +136,21 @@ class ConfigItem {
     }
 }
 
+/**
+ * The config item a POST /config body describes. The body names a config and carries one vote; the document id and
+ * the transaction hash are the orchestrator's own and are not taken from it. The id comes from the store, and the hash
+ * is the one of the update transaction the orchestrator derived and saw succeed. createConfig sets the status and the
+ * blockchain flag from the votes and the changes
+ * @param {any} rawConfigEnvelope - the request body
+ * @returns {ConfigItem}
+ */
+function configItemFromRequest(rawConfigEnvelope) {
+    const configItem = new ConfigItem(rawConfigEnvelope)
+    configItem.id = null
+    configItem.txHash = null
+    return configItem
+}
+
 //submissions are serialised through this queue: two first proposals arriving together would both see no pending
 //config and both create one, leaving a second VOTING document for init() to pick up after a restart
 let __createQueue = Promise.resolve()
@@ -218,7 +233,14 @@ class ConfigManager {
         }
         const pendingConfigDoc = await ConfigEnvelopeModel.findOne({status: {$in: [ConfigStatus.PENDING, ConfigStatus.VOTING]}}).exec()
         if (pendingConfigDoc) {
-            __pendingConfig = new ConfigItem(pendingConfigDoc.toPlainObject())
+            const rawPendingConfig = pendingConfigDoc.toPlainObject()
+            //the orchestrator stores a transaction hash only with the applied status: one on an open proposal came from a
+            //request, so the update transaction is derived instead of looked up by it
+            if (rawPendingConfig.txHash) {
+                logger.warn(`Ignoring the transaction hash stored on the ${rawPendingConfig.status} config ${rawPendingConfig.id}; its update transaction will be derived`)
+                rawPendingConfig.txHash = null
+            }
+            __pendingConfig = new ConfigItem(rawPendingConfig)
             if (!__pendingConfig.envelope.config.isValid) {
                 throw new Error(`Pending config is invalid. ${__pendingConfig.envelope.config.issuesString}`)
             }
@@ -280,7 +302,7 @@ class ConfigManager {
         if (!rawConfigEnvelope.signatures || rawConfigEnvelope.signatures.length !== 1)
             throw new ValidationError('Invalid signatures object')
 
-        const configItem = new ConfigItem(rawConfigEnvelope)
+        const configItem = configItemFromRequest(rawConfigEnvelope)
         const {config} = configItem.envelope
         if (!config.isValid)
             throw new ValidationError(`Invalid config. ${config.issuesString}`)
@@ -302,7 +324,7 @@ class ConfigManager {
             throw new ValidationError('Invalid signature')
         await consumeSignatureNonce(pubkey, nonce)
 
-        const {configToModify, signatureIndex} = getConfigToModify(configItem) || {}
+        const {configToModify, signatureIndex} = getConfigToModify(configItem, rawConfigEnvelope.id) || {}
         //a new signature cannot drop a PENDING update, a changed one can
         if (configToModify === __pendingConfig && configToModify.status === ConfigStatus.PENDING && signatureIndex >= 0
             && isRoundInFlight(configToModify, Date.now()))
@@ -709,12 +731,23 @@ async function pollForTransactionSuccess(hash, maxTime, network) {
 }
 
 /**
- * @param {ConfigItem} configItem
+ * Tells a vote from a new proposal. A request that names the config it votes on is a vote on that config, which must
+ * still be the current config or the open proposal and must carry its content; it never opens a proposal. A request
+ * that names none is a vote when its config and timestamp equal those of the current config or the open proposal
+ * @param {ConfigItem} configItem - the config item the request describes
+ * @param {string} [votedId] - id of the config the request votes on, as GET /config returned it
  * @returns {{configToModify: ConfigItem, signatureIndex: number}}
  */
-function getConfigToModify(configItem) {
+function getConfigToModify(configItem, votedId) {
     const {envelope} = configItem
     const signature = envelope.signatures[0]
+    if (votedId !== undefined && votedId !== null) {
+        const named = [__currentConfig, __pendingConfig].find(item => item && item.id === votedId)
+        if (!named)
+            throw new ValidationError('This config is no longer open for votes. Reload the page.')
+        if (!named.envelope.isPayloadEqual(envelope))
+            throw new ValidationError('The posted config does not match the config this id names. Reload the page.')
+    }
     let configToModify = null
     if (__currentConfig && __currentConfig.envelope.isPayloadEqual(configItem.envelope)) {
         if (signature.rejected)
@@ -730,8 +763,13 @@ function getConfigToModify(configItem) {
         return null
 
     const signatureIndex = configToModify.envelope.signatures.findIndex(s => s.pubkey === signature.pubkey)
-    if (signatureIndex >= 0 && ![ConfigStatus.VOTING, ConfigStatus.PENDING].includes(configToModify.status))
+    if (signatureIndex >= 0 && ![ConfigStatus.VOTING, ConfigStatus.PENDING].includes(configToModify.status)) {
+        //an operator who rejected the applied config can still approve it
+        const rejectedBefore = configToModify.envelope.signatures[signatureIndex].rejected
+        if (configToModify === __currentConfig && rejectedBefore && !signature.rejected)
+            return {configToModify, signatureIndex}
         throw new ValidationError('Signature cannot be modified for this config in status ' + configToModify.status)
+    }
     return {configToModify, signatureIndex}
 }
 
