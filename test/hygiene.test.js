@@ -136,6 +136,21 @@ describe('swagger specification matches the code', () => {
         expect(post.responses[400].content['application/json'].schema.$ref).toBe('#/components/schemas/ErrorResult')
     })
 
+    test('the medians of the data fetch table are numbers, as an even count averages the two middle values', () => {
+        const section = spec.components.schemas.DataFetch.properties.sections.items.properties
+        expect(section.clusterMedian.type).toBe('number')
+        expect(section.rows.items.properties.median.type).toBe('number')
+        expect([section.rows.items.properties.last.type, section.rows.items.properties.slowest.type]).toEqual(['integer', 'integer'])
+    })
+
+    test('the data fetch table is documented as a signed route, and the open statistics document the issue lines', () => {
+        const route = spec.paths['/statistics/data-fetch'].get
+        expect(route.security).toEqual([{ed25519Auth: []}])
+        expect(route.responses[200].content['application/json'].schema.$ref).toBe('#/components/schemas/DataFetch')
+        expect(Object.keys(spec.components.schemas.DataFetch.properties)).toEqual(['timestamp', 'sections'])
+        expect(spec.components.schemas.Statistics.properties.fetchIssues).toBeDefined()
+    })
+
     test('the gateway validation route is documented under its own path', () => {
         expect(spec.paths['/validate-gateways'].post.summary).toBe('Validate gateways')
         expect(spec.paths['/gateways'].post.summary).toBe('Post current node gateways')

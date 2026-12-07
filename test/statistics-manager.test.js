@@ -379,6 +379,7 @@ describe('one node cannot hide or invent a price alert', () => {
     const year = 365 * 24 * 60 * 60 * 1000
     const {configManager} = container
     const {allNodePubkeys, getCurrentConfigs} = configManager
+    const {getNodeConnection} = container.connectionManager
 
     /**
      * Run one round in which each node reports the given raw JSON as its lastOracleTimestamp for every contract.
@@ -412,6 +413,7 @@ describe('one node cannot hide or invent a price alert', () => {
     afterAll(() => {
         configManager.allNodePubkeys = allNodePubkeys
         configManager.getCurrentConfigs = getCurrentConfigs
+        container.connectionManager.getNodeConnection = getNodeConnection
     })
 
     test.each([
@@ -486,6 +488,7 @@ describe('a price alert flapping across the majority line mails once per throttl
     const timeframe = 5 * 60 * 1000
     const {configManager} = container
     const {allNodePubkeys, getCurrentConfigs} = configManager
+    const {getNodeConnection} = container.connectionManager
     const mockedNotifications = container.notificationsManager
 
     async function round(at, gbSeesFresh) {
@@ -527,6 +530,7 @@ describe('a price alert flapping across the majority line mails once per throttl
         container.notificationsManager = mockedNotifications
         configManager.allNodePubkeys = allNodePubkeys
         configManager.getCurrentConfigs = getCurrentConfigs
+        container.connectionManager.getNodeConnection = getNodeConnection
         delete configManager.hasNode
     })
 
@@ -747,6 +751,333 @@ describe('getMetrics bounds its query parameters', () => {
     test('a parameter qs parsed into an object is refused before Mongo is queried', async () => {
         await expect(statisticsManager.getMetrics({limit: {$gt: 0}})).rejects.toThrow('Invalid pagination parameter')
         expect(MetricsModel.find).not.toHaveBeenCalled()
+    })
+})
+
+describe('data fetch records in the statistics round', () => {
+    const {DataFetchHistory} = require('../domain/statistics/data-fetch')
+    const minute = 60 * 1000
+    const now = 28_333_334 * minute + 30_000
+    const {configManager, connectionManager} = container
+    const {allNodePubkeys} = configManager
+    const {getNodeConnection} = connectionManager
+    const fetches = duration => [{source: 'exchanges', baseAsset: 'USD', records: [4, 3, 2, 1, 0].map(ago => ({timestamp: now - 30_000 - ago * minute, outcome: 'ok', duration}))}]
+    const slowLine = 'exchanges: a fetch takes 45.0 s on this node and 6.0 s on the other nodes'
+    const lateLine = 'exchanges: 5 of the last 5 fetches failed, were skipped or were late (0 failed, 0 skipped, 5 late)'
+    const pointer = ' See Data fetch in the dashboard.'
+    const fetchIssues = reported => reported.filter(issue => issue.type.startsWith('DATA_'))
+
+    /**
+     * Runs one round. Every answer goes through JSON, as a node's frame does
+     * @param {Object<string, object>} answers - pubkey to the dataFetch field of its answer; undefined for a node on an older version
+     * @param {Object<string, object>} [fields] - pubkey to other fields of its answer
+     * @returns {Promise<object[]>} what the round reported to the notifications manager
+     */
+    async function round(answers, fields = {}) {
+        configManager.allNodePubkeys = () => Object.keys(answers)
+        connectionManager.getNodeConnection = pubkey => ({
+            isReady: true,
+            send: () => Promise.resolve(JSON.parse(JSON.stringify({currentTime: Date.now(), currentConfigHash: 'CCH', dataFetch: answers[pubkey], ...fields[pubkey]})))
+        })
+        container.notificationsManager.report.mockClear()
+        await statisticsManager.__requestStatistics()
+        return container.notificationsManager.report.mock.calls.map(([issue]) => issue)
+    }
+
+    beforeEach(() => {
+        jest.clearAllTimers()
+        jest.setSystemTime(now)
+        statisticsManager.__previousDedupKeys = new Set()
+        statisticsManager.__issues = {nodeIssues: {}, clusterIssues: {}, oracleIssues: {}}
+        statisticsManager.__dataFetch = new DataFetchHistory()
+    })
+
+    afterAll(() => {
+        configManager.allNodePubkeys = allNodePubkeys
+        connectionManager.getNodeConnection = getNodeConnection
+    })
+
+    test('a node\'s answer is validated where its other fields are', () => {
+        expect(normalizeNodeStatistics({currentTime: now, dataFetch: 'x'}).dataFetch).toBeNull()
+        expect(normalizeNodeStatistics({currentTime: now}).dataFetch).toBeNull()
+        const answer = {fetches: fetches(6000), gateways: {configured: 3, answering: 4}}
+        expect(normalizeNodeStatistics({currentTime: now, dataFetch: answer}).dataFetch)
+            .toEqual({fetches: fetches(6000), gateways: null})
+    })
+
+    test('the table is empty before the first round and is built by every round', async () => {
+        expect(new StatisticsManager().getDataFetch()).toEqual({timestamp: 0, sections: []})
+        jest.clearAllTimers() //the timers the new instance armed; clearing also puts the clock back
+        jest.setSystemTime(now)
+        await round({
+            GA: {fetches: fetches(45_000), gateways: {configured: 3, answering: 1}},
+            GB: {fetches: fetches(6000), gateways: null},
+            GC: undefined
+        })
+        const rows = () => statisticsManager.getDataFetch().sections[0].rows.map(row => [row.pubkey, row.median, row.gateways])
+        expect(statisticsManager.getDataFetch().timestamp).toBe(now)
+        expect(rows()).toEqual([['GA', 45_000, {configured: 3, answering: 1}], ['GB', 6000, null], ['GC', null, null]])
+        //the hour outlives a round in which a node sends nothing; its gateway numbers do not
+        await round({GA: undefined, GB: undefined})
+        expect(rows()).toEqual([['GA', 45_000, null], ['GB', 6000, null]])
+    })
+
+    test('the open statistics carry the issue lines and nothing else a node sent about its fetches; the mail names the gateways', async () => {
+        const all = {configured: 3, answering: 3}
+        const reported = await round({
+            GA: {fetches: fetches(45_000), gateways: {configured: 3, answering: 1}},
+            GB: {fetches: fetches(6000), gateways: all},
+            GC: {fetches: fetches(6000), gateways: all},
+            GD: undefined
+        })
+        const statistics = statisticsManager.getStatistics()
+        expect(statistics.fetchIssues).toEqual({nodes: {GA: [slowLine, lateLine]}, cluster: []})
+        for (const word of ['dataFetch', 'gateways', 'configured', 'answering', '"records"', '"duration"'])
+            expect(JSON.stringify(statistics)).not.toContain(word)
+        expect(Object.keys(statistics.nodeStatistics)).toEqual(['GA', 'GB', 'GC', 'GD'])
+        expect(fetchIssues(reported)).toEqual([
+            {
+                category: 'node',
+                scope: 'GA',
+                type: 'DATA_FETCH_SLOW',
+                dedupKey: 'node:GA:DATA_FETCH_SLOW',
+                recipient: {kind: 'pubkey', pubkey: 'GA'},
+                firstSeenAt: now,
+                message: `Data fetch is slower than on the other nodes. ${slowLine}; gateways: 1 of 3 answering.${pointer}`
+            },
+            expect.objectContaining({dedupKey: 'node:GA:DATA_FETCH_FAILED', message: `Data fetches failed, were skipped or were late. ${lateLine}; gateways: 1 of 3 answering.${pointer}`})
+        ])
+    })
+
+    test('a cluster fetch issue goes to every operator', async () => {
+        const failing = {fetches: [{source: 'exchanges', baseAsset: 'USD', records: [{timestamp: now - 30_000, outcome: 'failed', duration: 90_000}]}], gateways: null}
+        const line = 'exchanges: 2 of 3 reporting nodes had a failed, skipped or late fetch in the last 10 minutes'
+        const reported = await round({GA: failing, GB: failing, GC: {fetches: fetches(6000), gateways: null}})
+        expect(fetchIssues(reported)).toEqual([
+            {category: 'cluster', type: 'DATA_SOURCE_FAILING', dedupKey: 'cluster:DATA_SOURCE_FAILING', recipient: {kind: 'all'}, firstSeenAt: now, message: `Data fetches fail on most nodes. ${line}.${pointer}`}
+        ])
+        expect(statisticsManager.getStatistics().fetchIssues).toEqual({nodes: {}, cluster: [line]})
+    })
+
+    test('an issue that stands keeps the time it was first seen and takes the newest text', async () => {
+        const answers = duration => ({
+            GA: {fetches: fetches(duration), gateways: null},
+            GB: {fetches: fetches(6000), gateways: null},
+            GC: {fetches: fetches(6000), gateways: null}
+        })
+        await round(answers(45_000))
+        jest.setSystemTime(now + 20_000)
+        const reported = await round(answers(50_000))
+        expect(reported.find(issue => issue.dedupKey === 'node:GA:DATA_FETCH_SLOW')).toMatchObject({
+            firstSeenAt: now,
+            message: 'Data fetch is slower than on the other nodes. exchanges: a fetch takes 50.0 s on this node and 6.0 s on the other nodes.' + pointer
+        })
+    })
+
+    test('nodes on an older version raise no fetch issue', async () => {
+        expect(fetchIssues(await round({GA: undefined, GB: undefined}))).toEqual([])
+        expect(statisticsManager.getStatistics().fetchIssues).toEqual({nodes: {}, cluster: []})
+    })
+
+    test('a round whose fetch judgement throws keeps the fetch issues, lines and table of the round before, and raises its other issues', async () => {
+        const logger = require('../logger')
+        const answers = {
+            GA: {fetches: fetches(45_000), gateways: null},
+            GB: {fetches: fetches(6000), gateways: null},
+            GC: {fetches: fetches(6000), gateways: null}
+        }
+        const before = fetchIssues(await round(answers))
+        const lines = statisticsManager.getStatistics().fetchIssues
+        const table = statisticsManager.getDataFetch()
+        expect(before.map(issue => issue.dedupKey)).toEqual(['node:GA:DATA_FETCH_SLOW', 'node:GA:DATA_FETCH_FAILED'])
+        expect(lines.nodes.GA).toHaveLength(2)
+
+        jest.setSystemTime(now + minute)
+        const error = jest.spyOn(logger, 'error').mockImplementation(() => {})
+        jest.spyOn(statisticsManager.__dataFetch, 'update').mockImplementationOnce(() => {
+            throw new Error('history unusable')
+        })
+        try {
+            //GB names a connection issue this round, which the fetch judgement has no part in
+            const reported = await round({...answers, GA: {fetches: fetches(6000), gateways: null}}, {GB: {connectionIssues: ['peer down']}})
+            expect(reported.map(issue => issue.dedupKey)).toContain('node:GB:CONNECTION_ISSUES')
+            expect(fetchIssues(reported)).toEqual(before)
+            expect(statisticsManager.getStatistics().fetchIssues).toEqual(lines)
+            expect(statisticsManager.getDataFetch()).toEqual(table)
+            expect(statisticsManager.getDataFetch().timestamp).toBe(now)
+            expect(error).toHaveBeenCalledWith(expect.stringContaining('history unusable'))
+            expect(container.notificationsManager.flush).toHaveBeenCalled()
+        } finally {
+            error.mockRestore()
+        }
+    })
+
+    test('a node that left the config is gone from the lines and the table, and one that joined has a row without records', async () => {
+        await round({
+            GA: {fetches: fetches(45_000), gateways: null},
+            GB: {fetches: fetches(6000), gateways: null},
+            GC: {fetches: fetches(6000), gateways: null}
+        })
+        expect(Object.keys(statisticsManager.getStatistics().fetchIssues.nodes)).toEqual(['GA'])
+        jest.setSystemTime(now + minute)
+        await round({GB: {fetches: fetches(6000), gateways: null}, GC: {fetches: fetches(6000), gateways: null}, GD: undefined})
+        expect(statisticsManager.getStatistics().fetchIssues).toEqual({nodes: {}, cluster: []})
+        const [section] = statisticsManager.getDataFetch().sections
+        expect(section.rows.map(row => row.pubkey)).toEqual(['GB', 'GC', 'GD'])
+        expect(section.rows[2]).toEqual({pubkey: 'GD', last: null, median: null, slowest: null, failed: null, late: null, issue: false, gateways: null})
+    })
+
+    test('an empty config raises no fetch issue and builds an empty table', async () => {
+        await round({GA: {fetches: fetches(6000), gateways: null}})
+        jest.setSystemTime(now + minute)
+        const reported = await round({})
+        expect(fetchIssues(reported)).toEqual([])
+        expect(statisticsManager.getStatistics().fetchIssues).toEqual({nodes: {}, cluster: []})
+        expect(statisticsManager.getDataFetch()).toEqual({timestamp: now + minute, sections: []})
+        expect(statisticsManager.__statistics.currentTimestamp).toBe(now + minute)
+    })
+})
+
+//The failing rule has two forms: the cluster line while more than half of the reporting nodes are affected, and each
+//affected node's own line otherwise. A node's failed issue stays alive while the cluster line covers it, so its
+//first-seen time and its mail throttle survive the turns the two forms take. The mails go through the real
+//NotificationsManager
+describe('a failing fetch is mailed whichever form of the rule shows it', () => {
+    const NotificationsManager = require('../domain/notifications/notifications-manager')
+    const {DataFetchHistory} = require('../domain/statistics/data-fetch')
+    const minute = 60 * 1000
+    const start = 28_333_334 * minute + 30_000 //every round runs 30 s into its minute
+    const seven = ['GA', 'GB', 'GC', 'GD', 'GE', 'GF', 'GG']
+    const failedHeading = 'Data fetches failed, were skipped or were late.'
+    const failingHeading = 'Data fetches fail on most nodes.'
+    const fails = {outcome: 'failed', duration: 2000}
+    const fine = {outcome: 'ok', duration: 6000}
+    const late = {outcome: 'ok', duration: 30_000}
+    const fiveOfSevenFail = pubkey => (['GA', 'GB', 'GC', 'GD', 'GE'].includes(pubkey) ? fails : fine)
+    const {configManager, connectionManager} = container
+    const {allNodePubkeys} = configManager
+    const {getNodeConnection} = connectionManager
+    const mockedNotifications = container.notificationsManager
+    let mails
+
+    /**
+     * Runs the statistics round of one minute. Each node answers with the last five of its records, as a node does
+     * @param {number} at - minutes since the first round
+     * @param {function} outcome - (pubkey, minute) to the outcome and duration of that node's fetch in that minute
+     * @returns {Promise<void>}
+     */
+    async function round(at, outcome) {
+        const now = start + at * minute
+        jest.setSystemTime(now)
+        connectionManager.getNodeConnection = pubkey => ({
+            isReady: true,
+            send: () => {
+                const records = []
+                for (let m = Math.max(0, at - 4); m <= at; m++)
+                    records.push({timestamp: start - 30_000 + m * minute, ...outcome(pubkey, m)})
+                const dataFetch = {fetches: [{source: 'exchanges', baseAsset: 'USD', records}], gateways: null}
+                return Promise.resolve(JSON.parse(JSON.stringify({currentTime: now, currentConfigHash: 'CCH', dataFetch})))
+            }
+        })
+        await statisticsManager.__requestStatistics()
+    }
+
+    /**
+     * @param {string} heading - the heading of the issue in the mail
+     * @returns {Array<[string, number]>} recipient and minute of every mail that carries the issue
+     */
+    function mailed(heading) {
+        return mails.filter(mail => mail.html.includes(heading)).map(({to, at}) => [to, at])
+    }
+
+    function recordMail(to, html) {
+        mails.push({to, at: (Date.now() - start) / minute, html})
+        return Promise.resolve()
+    }
+
+    beforeAll(() => {
+        configManager.allNodePubkeys = () => seven
+        configManager.hasNode = pubkey => seven.includes(pubkey)
+    })
+
+    beforeEach(() => {
+        jest.clearAllTimers()
+        mails = []
+        container.notificationsManager = new NotificationsManager()
+        container.emailProvider.sendToPubkey.mockReset()
+        container.emailProvider.sendToPubkey.mockImplementation((pubkey, subject, html) => recordMail(pubkey, html))
+        container.emailProvider.sendToAll.mockReset()
+        container.emailProvider.sendToAll.mockImplementation((subject, html) => recordMail('all', html))
+        statisticsManager.__previousDedupKeys = new Set()
+        statisticsManager.__issues = {nodeIssues: {}, clusterIssues: {}, oracleIssues: {}}
+        statisticsManager.__dataFetch = new DataFetchHistory()
+    })
+
+    afterAll(() => {
+        container.notificationsManager = mockedNotifications
+        configManager.allNodePubkeys = allNodePubkeys
+        connectionManager.getNodeConnection = getNodeConnection
+        delete configManager.hasNode
+    })
+
+    test('a node that fails all the time is mailed although the cluster form keeps taking its place', async () => {
+        //GA, GB and GC fail every minute. GD to GG fetch in 6 s and are late once an hour each, 15 minutes apart, so
+        //four of the seven nodes are affected for 10 minutes in every 15, and three for the other 5
+        const lateAt = {GD: 0, GE: 15, GF: 30, GG: 45}
+        const outcome = (pubkey, m) => {
+            if (!(pubkey in lateAt))
+                return fails
+            return m % 60 === lateAt[pubkey] ? late : fine
+        }
+        const forms = []
+        for (let at = 0; at < 180; at++) {
+            await round(at, outcome)
+            const {nodes, cluster} = statisticsManager.getStatistics().fetchIssues
+            forms.push(cluster.length ? 'cluster' : Object.keys(nodes).join())
+        }
+        //the cluster line at minutes 0 to 9 of every quarter hour, the lines of GA, GB and GC at minutes 10 to 14
+        const quarter = [...new Array(10).fill('cluster'), ...new Array(5).fill('GA,GB,GC')]
+        expect(forms).toEqual(new Array(12).fill(quarter).flat())
+
+        //once each, at the first minute their own line stands after an hour of being affected
+        expect(mailed(failedHeading).sort()).toEqual([['GA', 70], ['GB', 70], ['GC', 70]])
+        expect(mailed(failingHeading)).toEqual([])
+    })
+
+    test('a failing source is mailed once it has stood for an hour, and the nodes it covers are not mailed meanwhile', async () => {
+        for (let at = 0; at < 90; at++)
+            await round(at, fiveOfSevenFail)
+        expect(mailed(failingHeading)).toEqual([['all', 60]])
+        expect(mailed(failedHeading)).toEqual([])
+    })
+
+    test('when the source recovers for most nodes, a node that kept failing is mailed in the next round', async () => {
+        //a node writes each record once: GB to GE recover from minute 90 on, and their earlier records stay failed
+        const outcome = (pubkey, m) => (pubkey === 'GA' || m < 90 ? fiveOfSevenFail(pubkey) : fine)
+        let ownLineFrom = null
+        for (let at = 0; at < 120; at++) {
+            await round(at, outcome)
+            if (ownLineFrom === null && statisticsManager.getStatistics().fetchIssues.nodes.GA)
+                ownLineFrom = at
+        }
+        //the last failed fetch of GB to GE, at minute 89, leaves the 10-minute window at minute 99
+        expect(ownLineFrom).toBe(99)
+        expect(mailed(failedHeading)).toEqual([['GA', 99]])
+        expect(mailed(failingHeading)).toEqual([['all', 60]])
+    })
+
+    test('a covered issue is not in the open statistics', async () => {
+        await round(0, fiveOfSevenFail)
+        const statistics = statisticsManager.getStatistics()
+        expect(statistics.fetchIssues).toEqual({
+            nodes: {},
+            cluster: ['exchanges: 5 of 7 reporting nodes had a failed, skipped or late fetch in the last 10 minutes']
+        })
+        expect(JSON.stringify(statistics)).not.toContain('DATA_FETCH_FAILED')
+        //held to keep its clock, and handed to nobody
+        expect(statisticsManager.__issues.nodeIssues.GA.DATA_FETCH_FAILED).toMatchObject({covered: true, timestamp: start})
+        expect(container.notificationsManager._peek('node:GA:DATA_FETCH_FAILED')).toBeUndefined()
+        expect(container.notificationsManager._peek('cluster:DATA_SOURCE_FAILING')).toBeDefined()
     })
 })
 

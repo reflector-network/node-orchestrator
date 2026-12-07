@@ -68,7 +68,8 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | `GET /config/history` | signed | full envelopes, newest first; `status` must be one of `voting`, `pending`, `applied`, `rejected`, `replaced`, `initiator` a valid public key; `page` is at least 1, `pageSize` is clamped to 1-100 (default 10) |
 | `GET /nodes` | none | public keys of the current nodes (`defaultNodes` before the first configuration) |
 | `GET /monitoring-key` | none | the configured `monitoringKey` |
-| `GET /statistics` | none | node statistics, node domains and per-contract timelines |
+| `GET /statistics` | none | node statistics, node domains, per-contract timelines and the data fetch issue lines (`fetchIssues`, no gateway numbers) |
+| `GET /statistics/data-fetch` | signed | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers |
 | `GET /metrics` | signed | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
 | `GET /logs` | signed | log file names of the caller's node |
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile}`. The node sends the whole file in one WebSocket frame, capped at 4 MiB, which covers the node's 2 MiB rotated logs with room for JSON escaping. A larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
@@ -144,8 +145,10 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   it must name that node. A log file name must equal the one inside the signed route.
 - `STATISTICS_REQUEST` is not signed: it has no operator behind it. The response feeds the unauthenticated
   `GET /statistics`, apart from the gateway metrics, which are stored and served by the signed `GET /metrics`. The
-  node trusts whatever answers on its configured `orchestratorUrl`; with an `https` or `wss` URL, TLS is what
-  authenticates the orchestrator.
+  data fetch records and the gateway numbers a node reports are kept in memory and are not part of
+  `GET /statistics`, which carries only the issue lines made from them; the table built from them is served only by
+  the signed `GET /statistics/data-fetch`. The node trusts whatever answers on its configured `orchestratorUrl`; with
+  an `https` or `wss` URL, TLS is what authenticates the orchestrator.
 - **Anonymous connection caps key on the client address.** That is the TCP peer address, or, only when
   that peer is listed in `trustedProxies`, the address the proxy forwards. A proxy listed there is trusted to report
   client addresses honestly. Node connections are capped per public key instead, so a cluster of any size connects
@@ -184,7 +187,18 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   longer the current one or the open proposal is refused and opens no proposal, and one whose config and timestamp
   differ from those of the config it names is refused as well.
 - **Statistics.** Nodes are polled 10 s after start, then 60 s after each round ends. Gateway metrics are stored per
-  round and deleted after 7 days.
+  round and deleted after 7 days. The data fetch records a node reports (one per minute and fetch key: `ok`, `failed`
+  or `skipped`, with a duration) are validated field by field and kept in memory for 60 minutes, by minute; a restart
+  starts the hour empty. Four rules read the last 10 minutes of them. The node times a fetch from the moment it
+  starts it, 15 s after the minute, or from the moment the minute began to wait behind an earlier fetch. A fetch
+  above 25 s is late: 25 s past that start is 40 s after the minute, when the other nodes stop waiting for its data. A
+  node is slow when its median fetch time is more than twice the median of the other nodes and at least 5 s more, with
+  at least two other nodes reporting. A source is slow when the median of the nodes' fetch times is above 15 s. A
+  source is failing when more than half of the reporting nodes had a failed, skipped or late fetch; otherwise each such
+  node is told of its own failed, skipped and late fetches. The two source rules apply only when a majority of the
+  config's nodes report, and a node that reports nothing raises no fetch issue and is left out of every comparison; a
+  node's last records still count for up to ten minutes after it stops answering. Every limit is a constant in
+  `domain/statistics/data-fetch.js`.
 - **Landed transactions.** Horizon is scanned ledger by ledger, 10 s after each scan ends; only transactions Horizon
   marks successful count as landed rounds. A price round that moves an asset by 20% or more is reported to the
   monitoring key. The scan state is persisted in the `statistics` collection. A stored snapshot that cannot be
@@ -204,7 +218,11 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   node, each at most 254 characters, and registers them with OneSignal before storing them. Each OneSignal send has a
   15 s deadline. An item is dropped 7 days after its last send, or 7 days after it was raised if it was never sent.
   An issue that clears and comes back within the throttle window of its last mail (1 h for a stale oracle, 6 or 24 h
-  for the others) is not mailed again until that window has passed, however often it flaps.
+  for the others) is not mailed again until that window has passed, however often it flaps. A data fetch issue is
+  mailed once it has stood for an hour and at most once a day. A node's failed fetches stand from the round the node
+  is first affected until it is affected for no source, also while the line of a failing source takes the place of
+  its own; they are mailed only in a round in which its own line stands. For `exchanges` the mail names the last
+  gateway numbers the node reported within the hour when not every configured gateway answered or none was configured.
 
 ## Upgrade and rollback
 
