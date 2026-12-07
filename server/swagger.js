@@ -122,6 +122,70 @@ const globalSwaggerConfig = {
                     },
                     currentConfigHash: {
                         type: 'string'
+                    },
+                    fetchIssues: {
+                        type: 'object',
+                        description: 'Data fetch issue lines, without gateway numbers',
+                        properties: {
+                            nodes: {
+                                type: 'object',
+                                description: 'Issue lines by node public key',
+                                additionalProperties: {
+                                    type: 'array',
+                                    items: {type: 'string'}
+                                }
+                            },
+                            cluster: {
+                                type: 'array',
+                                items: {type: 'string'}
+                            }
+                        }
+                    }
+                }
+            },
+            DataFetch: {
+                type: 'object',
+                description: 'The last hour of data fetches, one section per source and base asset',
+                properties: {
+                    timestamp: {
+                        type: 'integer',
+                        format: 'int64'
+                    },
+                    sections: {
+                        type: 'array',
+                        items: {
+                            type: 'object',
+                            properties: {
+                                source: {type: 'string'},
+                                baseAsset: {type: 'string'},
+                                label: {type: 'string'},
+                                clusterMedian: {type: 'number', nullable: true, description: 'Median of the median durations of the nodes, ms; the mean of the two middle ones for an even count'},
+                                rows: {
+                                    type: 'array',
+                                    items: {
+                                        type: 'object',
+                                        properties: {
+                                            pubkey: {type: 'string'},
+                                            last: {type: 'integer', nullable: true, description: 'Duration of the last successful fetch, ms'},
+                                            median: {type: 'number', nullable: true, description: 'The mean of the two middle durations for an even count, ms'},
+                                            slowest: {type: 'integer', nullable: true},
+                                            failed: {type: 'integer', nullable: true, description: 'Failed and skipped fetches'},
+                                            late: {type: 'integer', nullable: true},
+                                            issue: {type: 'boolean'},
+                                            gateways: {
+                                                type: 'object',
+                                                nullable: true,
+                                                description: 'Only in the exchanges section',
+                                                properties: {
+                                                    configured: {type: 'integer'},
+                                                    answering: {type: 'integer'}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             },

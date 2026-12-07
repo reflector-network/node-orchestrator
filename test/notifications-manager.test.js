@@ -170,6 +170,23 @@ describe('NotificationsManager flush', () => {
         expect(container.emailProvider.sendToPubkey).toHaveBeenCalledTimes(1)
         expect(manager._peek(key).throttleMs).toBe(6 * 60 * minute)
     })
+
+    test.each(['DATA_FETCH_SLOW', 'DATA_FETCH_FAILED', 'DATA_SOURCE_SLOW', 'DATA_SOURCE_FAILING'])('%s is mailed once it has stood for an hour, and at most once a day', async type => {
+        const hour = 60 * 60 * 1000
+        const key = 'cluster:' + type
+        manager.report({category: 'cluster', type, message: 'm', recipient: {kind: 'all'}, firstSeenAt: Date.now() - hour + 5000, dedupKey: key})
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).not.toHaveBeenCalled()
+        manager._peek(key).firstSeenAt = Date.now() - hour
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(1)
+        manager._peek(key).notificationTimestamp = Date.now() - 24 * hour + 5000
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(1)
+        manager._peek(key).notificationTimestamp = Date.now() - 24 * hour - 1
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(2)
+    })
 })
 
 function hoursToMs(h) {

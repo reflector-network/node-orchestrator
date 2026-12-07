@@ -7,6 +7,10 @@ const MetricsModel = require('../../persistence-layer/models/metrics-model')
 const container = require('../container')
 const ConfigStatus = require('../config-status')
 const {parseBoundedInt} = require('../utils')
+const {
+    fetchIssueTypes, normalizeDataFetch, DataFetchHistory, evaluateDataFetch, fetchIssueMails, fetchIssueLines,
+    buildDataFetchTable
+} = require('./data-fetch')
 
 const issueTypes = {
     CONNECTION_ISSUES: 'CONNECTION_ISSUES',
@@ -17,7 +21,8 @@ const issueTypes = {
     WRONG_PENDING_CONFIG: 'WRONG_PENDING_CONFIG',
     PRICE_UPDATE_ISSUE: 'PRICE_UPDATE_ISSUE',
     CLUSTER_UPDATE_ISSUE: 'CLUSTER_UPDATE_ISSUE',
-    NO_MAJORITY: 'NO_MAJORITY'
+    NO_MAJORITY: 'NO_MAJORITY',
+    ...fetchIssueTypes
 }
 
 const maxConnectionIssues = 50
@@ -87,7 +92,8 @@ function normalizeNodeStatistics(statistics) {
         currentConfigHash: typeof statistics.currentConfigHash === 'string' ? statistics.currentConfigHash : null,
         pendingConfigHash: typeof statistics.pendingConfigHash === 'string' ? statistics.pendingConfigHash : null,
         version: typeof statistics.version === 'string' ? statistics.version : null,
-        timeshift: 0
+        timeshift: 0,
+        dataFetch: normalizeDataFetch(statistics.dataFetch)
     }
 }
 
@@ -292,7 +298,22 @@ class StatisticsManager {
     __previousDedupKeys = new Set()
     __statistics = {}
     __gatewaysMetrics = {}
+    //the last hour of the nodes' fetch records, kept in memory only
+    __dataFetch = new DataFetchHistory()
+    //what the last round that judged it made of it: the table, the issue lines of the open statistics and the issue
+    //records
+    __dataFetchTable = {timestamp: 0, sections: []}
+    __fetchIssueLines = {nodes: {}, cluster: []}
+    __fetchIssueRecords = {nodes: {}, cluster: {}}
     __issues = {nodeIssues: {}, clusterIssues: {}, oracleIssues: {}}
+
+    /**
+     * The hour table of the data fetches, with the gateway numbers: served to cluster operators only
+     * @return {{timestamp: number, sections: object[]}}
+     */
+    getDataFetch() {
+        return this.__dataFetchTable
+    }
 
     getStatistics() {
         const currentConfig = container.configManager.currentConfig
@@ -321,6 +342,11 @@ class StatisticsManager {
         for (const pubkey in this.__issues.nodeIssues) {
             for (const type in this.__issues.nodeIssues[pubkey]) {
                 const item = this.__issues.nodeIssues[pubkey][type]
+                //A failed fetch issue the cluster line covers is held: it is not reported, so its notification item is
+                //cleared as for a gone issue - dropped when never mailed, kept as a tombstone with its throttle when
+                //mailed. Its first-seen time stays in the record and goes out with the report once its own line stands
+                if (item.covered)
+                    continue
                 const key = nodeIssueDedupKey(pubkey, type)
                 currentKeys.add(key)
                 container.notificationsManager.report({
@@ -414,6 +440,8 @@ class StatisticsManager {
             const nodeStatistics = {}
             //rebuilt every round, so metrics a node sent never outlive the round they arrived in
             const gatewaysMetrics = {}
+            //pubkey -> the node's validated fetch records, or null for a node without statistics
+            const dataFetch = {}
             const statisticsData = await Promise.allSettled(requests)
             for (const response of statisticsData) {
                 const {pubkey, statistics} = response.value
@@ -424,6 +452,10 @@ class StatisticsManager {
                     //every node that answered keeps its key, so a round still stores a document when no node sends metrics
                     gatewaysMetrics[pubkey] = storable ? statistics.gatewaysMetrics : undefined
                     statistics.gatewaysMetrics = undefined
+                    dataFetch[pubkey] = statistics.dataFetch
+                    statistics.dataFetch = undefined
+                } else {
+                    dataFetch[pubkey] = null
                 }
                 nodeStatistics[pubkey] = statistics
             }
@@ -433,6 +465,13 @@ class StatisticsManager {
 
             const configData = container.configManager.getCurrentConfigs()
             const issuesData = collectIssues(nodeStatistics, configData)
+            this.__judgeDataFetch(dataFetch, nodes)
+            for (const [pubkey, records] of Object.entries(this.__fetchIssueRecords.nodes)) {
+                //records kept from the round before may name a node that has left the config since
+                if (issuesData.nodeIssues[pubkey])
+                    Object.assign(issuesData.nodeIssues[pubkey], records)
+            }
+            Object.assign(issuesData.clusterIssues, this.__fetchIssueRecords.cluster)
 
             this.__statistics = {
                 nodeStatistics,
@@ -441,7 +480,8 @@ class StatisticsManager {
                 pendingConfigHash: configData?.pendingConfig?.hash,
                 contractsInfo: Object.fromEntries(
                     Object.entries(configData?.currentConfig?.config.config.contracts || {})
-                        .map(([contractId, contract]) => [contractId, {type: contract.type, timeframe: contract.timeframe}]))
+                        .map(([contractId, contract]) => [contractId, {type: contract.type, timeframe: contract.timeframe}])),
+                fetchIssues: this.__fetchIssueLines
             }
             this.__processIssues(issuesData, nodes.length)
             this.__reportIssues()
@@ -459,12 +499,52 @@ class StatisticsManager {
         }
     }
 
+    /**
+     * Judge this round's fetch records. A round in which that throws keeps what the round before made of them, issue
+     * records included: a round without them would clear every standing fetch issue and start its mail clock again
+     * @param {Object<string, object|null>} dataFetch - pubkey to the node's validated fetch records, or null
+     * @param {string[]} pubkeys - the nodes of the config
+     */
+    __judgeDataFetch(dataFetch, pubkeys) {
+        try {
+            const now = Date.now()
+            this.__dataFetch.update(dataFetch, now)
+            const issues = evaluateDataFetch(this.__dataFetch, pubkeys, now)
+            const table = buildDataFetchTable(this.__dataFetch, pubkeys, issues, now)
+            const lines = fetchIssueLines(issues)
+            const mails = fetchIssueMails(issues, this.__dataFetch)
+            const records = {nodes: {}, cluster: {}}
+            for (const [pubkey, texts] of Object.entries(mails.nodes)) {
+                records.nodes[pubkey] = {}
+                for (const [type, text] of Object.entries(texts))
+                    records.nodes[pubkey][type] = new IssueRecord(type, text, now)
+            }
+            //held while the cluster line covers it, so that its first-seen time and mail throttle belong to the node
+            //being affected rather than to the form of the rule that shows it; __reportIssues does not report it
+            for (const [pubkey, texts] of Object.entries(mails.covered)) {
+                records.nodes[pubkey] = records.nodes[pubkey] || {}
+                for (const [type, text] of Object.entries(texts)) {
+                    records.nodes[pubkey][type] = new IssueRecord(type, text, now)
+                    records.nodes[pubkey][type].covered = true
+                }
+            }
+            for (const [type, text] of Object.entries(mails.cluster))
+                records.cluster[type] = new IssueRecord(type, text, now)
+            this.__dataFetchTable = table
+            this.__fetchIssueLines = lines
+            this.__fetchIssueRecords = records
+        } catch (e) {
+            logger.error(`Error judging the data fetch records, the last round's results are kept: ${e.message}`)
+        }
+    }
+
 
     __processIssues(newIssuesData, totalNodesCount) {
         function getUpdatedIssues(currentIssues, newIssues) {
             const updated = Object.keys(currentIssues).reduce((acc, key) => {
                 if (key in newIssues) {
-                    acc[key] = currentIssues[key]
+                    //a standing issue keeps the time it was first seen and takes the newest text
+                    acc[key] = {...newIssues[key], timestamp: currentIssues[key].timestamp}
                     delete newIssues[key]
                 }
                 return acc

@@ -24,6 +24,27 @@ function statisticsRoutes(app) {
 
     /**
      * @openapi
+     * /statistics/data-fetch:
+     *   get:
+     *     summary: Get the last hour of data fetches per source and node
+     *     description: Last, median and slowest duration, failed and late counts per node, and for the exchanges
+     *       source each node's gateway numbers. Served to cluster operators only.
+     *     tags:
+     *       - Statistics
+     *     security:
+     *       - ed25519Auth: []
+     *     responses:
+     *       200:
+     *         description: Data fetch table
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/DataFetch'
+     */
+    registerRoute(app, 'statistics/data-fetch', {method: 'get', authMode: AuthMode.auth}, () => statisticsManager.getDataFetch())
+
+    /**
+     * @openapi
      * /metrics:
      *   get:
      *     summary: Get metrics

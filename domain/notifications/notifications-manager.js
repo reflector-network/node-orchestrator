@@ -1,5 +1,6 @@
 /*eslint-disable class-methods-use-this */
 const logger = require('../../logger')
+const {limits} = require('../statistics/data-fetch')
 const container = require('../container')
 
 function hoursToMs(hours) {
@@ -22,6 +23,10 @@ const throttleHoursByType = {
     TIME_SHIFT: 24,
     PRICE_UPDATE_ISSUE: 1,
     CLUSTER_UPDATE_ISSUE: 6,
+    DATA_FETCH_SLOW: limits.mailEveryHours,
+    DATA_FETCH_FAILED: limits.mailEveryHours,
+    DATA_SOURCE_SLOW: limits.mailEveryHours,
+    DATA_SOURCE_FAILING: limits.mailEveryHours,
     PRICE_SPIKE: 24 * 365,
     DAO_BALLOT_CREATED: 24 * 365,
     DAO_VOTE: 24 * 365
@@ -35,7 +40,11 @@ const minAgeMsByType = {
     CLUSTER_UPDATE_ISSUE: hoursToMs(0.5),
     CONFIG_NOT_APPROVED: hoursToMs(0.1),
     WRONG_CONFIG: hoursToMs(0.1),
-    WRONG_PENDING_CONFIG: hoursToMs(0.1)
+    WRONG_PENDING_CONFIG: hoursToMs(0.1),
+    DATA_FETCH_SLOW: hoursToMs(limits.mailAfterHours),
+    DATA_FETCH_FAILED: hoursToMs(limits.mailAfterHours),
+    DATA_SOURCE_SLOW: hoursToMs(limits.mailAfterHours),
+    DATA_SOURCE_FAILING: hoursToMs(limits.mailAfterHours)
 }
 
 //how long an item is kept after its last send, or while it has never been sent
