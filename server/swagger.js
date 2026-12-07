@@ -79,6 +79,7 @@ const globalSwaggerConfig = {
             ConfigEnvelope: {
                 type: 'object',
                 properties: {
+                    id: {type: 'string', description: 'Id of the config. Optional in a POST /config request, where it names the config the request votes on, as GET /config returned it'},
                     config: {type: 'object', $ref: '#/components/schemas/Config'},
                     signatures: {type: 'array', items: {type: 'object', $ref: '#/components/schemas/Signature'}},
                     timestamp: {type: 'integer'},

@@ -753,3 +753,182 @@ describe('getMetrics bounds its query parameters', () => {
 afterAll(() => {
     jest.clearAllTimers()
 })
+
+describe('config issues follow the operator\'s approval', () => {
+    const {collectIssues} = require('../domain/statistics/statistics-manager')
+    const approved = pubkey => ({pubkey, rejected: false})
+    const rejected = pubkey => ({pubkey, rejected: true})
+    const runs = (currentConfigHash, pendingConfigHash = null) =>
+        ({currentConfigHash, pendingConfigHash, connectionIssues: [], timeshift: 0, oracleStatistics: {}})
+
+    /**
+     * @param {object[]} currentSignatures - votes on the current config
+     * @param {object[]} [pendingSignatures] - votes on the pending update; none when left out
+     * @param {string} [pendingStatus] - status of the pending update
+     * @returns {object} what configManager.getCurrentConfigs() returns
+     */
+    function configs(currentSignatures, pendingSignatures, pendingStatus = 'pending') {
+        const entry = (hash, signatures, status) => ({hash, config: {config: {contracts: {}}, signatures, status, timestamp: Date.now()}})
+        return {
+            currentConfig: entry('CURRENT', currentSignatures, 'applied'),
+            pendingConfig: pendingSignatures ? entry('NEXT', pendingSignatures, pendingStatus) : null
+        }
+    }
+
+    const issuesOf = (stats, configData) => collectIssues({GA: stats}, configData).nodeIssues.GA
+
+    test('a node behind whose operator has not approved the current config is asked to approve it', () => {
+        for (const signatures of [[approved('GB')], [approved('GB'), rejected('GA')]]) {
+            const issues = issuesOf(runs('OLD'), configs(signatures))
+            expect(Object.keys(issues)).toEqual(['CONFIG_NOT_APPROVED'])
+            expect(issues.CONFIG_NOT_APPROVED.message)
+                .toBe('Node does not run the current config. Approve the current config in the dashboard; the node takes it only with your approval.')
+        }
+    })
+
+    test('a node behind although its operator approved the current config is pointed at its log', () => {
+        const issues = issuesOf(runs('OLD'), configs([approved('GB'), approved('GA')]))
+        expect(Object.keys(issues)).toEqual(['WRONG_CONFIG'])
+        expect(issues.WRONG_CONFIG.message)
+            .toBe('Node does not run the current config although you approved it. Check the node log: it says why the node refused the config.')
+    })
+
+    test('a node on the current config raises neither, whether or not its operator approved it', () => {
+        expect(issuesOf(runs('CURRENT'), configs([approved('GB')]))).toEqual({})
+        expect(issuesOf(runs('CURRENT'), configs([approved('GB'), approved('GA')]))).toEqual({})
+    })
+
+    test('a pending update is an issue only for a node whose operator approved it and that does not hold it', () => {
+        const current = [approved('GA'), approved('GB')]
+        expect(issuesOf(runs('CURRENT'), configs(current, [approved('GB'), approved('GC')]))).toEqual({})
+        expect(issuesOf(runs('CURRENT'), configs(current, [approved('GB'), approved('GC'), rejected('GA')]))).toEqual({})
+        expect(issuesOf(runs('CURRENT', 'NEXT'), configs(current, [approved('GA'), approved('GB')]))).toEqual({})
+        expect(issuesOf(runs('CURRENT'), configs(current, [approved('GA')], 'voting'))).toEqual({})
+
+        const issues = issuesOf(runs('CURRENT'), configs(current, [approved('GA'), approved('GB')]))
+        expect(Object.keys(issues)).toEqual(['WRONG_PENDING_CONFIG'])
+        expect(issues.WRONG_PENDING_CONFIG.message)
+            .toBe('Node does not hold the pending update although you approved it. Check the node log: it says why the node did not schedule the update.')
+    })
+
+    test('a current config without signatures asks the node that does not run it for an approval', () => {
+        const configData = configs([])
+        delete configData.currentConfig.config.signatures
+        expect(Object.keys(issuesOf(runs('OLD'), configData))).toEqual(['CONFIG_NOT_APPROVED'])
+        expect(issuesOf(runs('CURRENT'), configData)).toEqual({})
+    })
+
+    test('without a current config no config issue is raised', () => {
+        const configData = {currentConfig: null, pendingConfig: null}
+        expect(issuesOf(runs('OLD'), configData)).toEqual({})
+        expect(collectIssues({GA: runs(null)}, configData).oracleIssues).toEqual({})
+    })
+
+    test('a pending config of null raises no pending issue', () => {
+        const configData = configs([approved('GA')])
+        expect(configData.pendingConfig).toBeNull()
+        expect(issuesOf(runs('CURRENT'), configData)).toEqual({})
+        expect(issuesOf(runs('CURRENT', 'NEXT'), configData)).toEqual({})
+        expect(collectIssues({GA: runs('CURRENT', 'NEXT')}, configData).clusterIssues).toEqual({})
+    })
+})
+
+describe('an approved update that is not applied after its switch time', () => {
+    const {collectIssues} = require('../domain/statistics/statistics-manager')
+    const realNow = Date.now()
+    const switchTime = Date.UTC(2026, 11, 9, 14, 0)
+    const expirationDate = Date.UTC(2026, 11, 16, 9, 30)
+
+    /**
+     * @param {string} status - status of the update
+     * @returns {object} what configManager.getCurrentConfigs() returns while the update is open
+     */
+    function withUpdate(status) {
+        return {
+            currentConfig: {hash: 'CURRENT', config: {config: {contracts: {}}, signatures: [], status: 'applied', timestamp: 0}},
+            pendingConfig: {hash: 'NEXT', config: {config: {contracts: {}}, signatures: [], status, timestamp: switchTime, expirationDate}}
+        }
+    }
+
+    function clusterIssuesAt(time, configData) {
+        jest.setSystemTime(time)
+        return collectIssues({}, configData).clusterIssues
+    }
+
+    afterAll(() => jest.setSystemTime(realNow))
+
+    test('is a cluster issue from its switch time on, with the switch time and the expiration date in its text', () => {
+        expect(clusterIssuesAt(switchTime, withUpdate('pending'))).toEqual({})
+
+        const issues = clusterIssuesAt(switchTime + 1, withUpdate('pending'))
+        expect(Object.keys(issues)).toEqual(['CLUSTER_UPDATE_ISSUE'])
+        expect(issues.CLUSTER_UPDATE_ISSUE.message).toBe('The approved update scheduled for 2026-12-09 14:00 UTC is still not applied. '
+            + 'The cluster tries it again every 2 minutes until it expires at 2026-12-16 09:30 UTC. '
+            + 'Check that the nodes of the operators who approved it are online: a node takes part only with its operator\'s approval.')
+        expect(issues.CLUSTER_UPDATE_ISSUE.timestamp).toBe(switchTime + 1)
+    })
+
+    test('a proposal still in voting is none, however far behind its timestamp lies', () => {
+        expect(clusterIssuesAt(switchTime + 24 * 60 * 60 * 1000, withUpdate('voting'))).toEqual({})
+    })
+
+    test('an expiration date that is not a number does not stop the round', () => {
+        const configData = withUpdate('pending')
+        configData.pendingConfig.config.expirationDate = String(expirationDate)
+        expect(clusterIssuesAt(switchTime + 1, configData).CLUSTER_UPDATE_ISSUE.message).toContain('until it expires at 2026-12-16 09:30 UTC.')
+        configData.pendingConfig.config.expirationDate = 'soon'
+        expect(clusterIssuesAt(switchTime + 1, configData).CLUSTER_UPDATE_ISSUE.message).toContain('until it expires at soon.')
+    })
+
+    describe('when it allows early submission', () => {
+        const approved = pubkey => ({pubkey, rejected: false})
+        const rejected = pubkey => ({pubkey, rejected: true})
+        const nodes = pubkeys => Object.fromEntries(pubkeys.map(pubkey => [pubkey, {pubkey}]))
+        const twoDaysEarly = switchTime - 2 * 24 * 60 * 60 * 1000
+
+        /**
+         * @param {object[]} signatures - votes on the update
+         * @param {{allowEarlySubmission: boolean, minDate: number}} [options] - what the update says about its time
+         * @returns {object} a cluster of GA, GB and GC with an update open that removes GC and adds GD
+         */
+        function earlyUpdate(signatures, {allowEarlySubmission = true, minDate = 0} = {}) {
+            const configData = withUpdate('pending')
+            configData.currentConfig.config.config.nodes = nodes(['GA', 'GB', 'GC'])
+            Object.assign(configData.pendingConfig.config, {signatures, allowEarlySubmission})
+            Object.assign(configData.pendingConfig.config.config, {nodes: nodes(['GA', 'GB', 'GD']), minDate})
+            return configData
+        }
+
+        test('it is a cluster issue before its switch time once every node that stays has signed, and the text says why', () => {
+            const issues = clusterIssuesAt(twoDaysEarly, earlyUpdate([approved('GA'), approved('GB')]))
+            expect(Object.keys(issues)).toEqual(['CLUSTER_UPDATE_ISSUE'])
+            expect(issues.CLUSTER_UPDATE_ISSUE.message)
+                .toBe('The update scheduled for 2026-12-09 14:00 UTC allows early submission and has every signature it needs, and it is still not applied. '
+                    + 'The cluster tries it again every 2 minutes until it expires at 2026-12-16 09:30 UTC. '
+                    + 'Check that the nodes of the operators who approved it are online: a node takes part only with its operator\'s approval.')
+        })
+
+        test('it is none before its switch time while a node that stays has not signed or has withdrawn', () => {
+            expect(clusterIssuesAt(twoDaysEarly, earlyUpdate([approved('GA')]))).toEqual({})
+            expect(clusterIssuesAt(twoDaysEarly, earlyUpdate([approved('GA'), rejected('GB')]))).toEqual({})
+            //GC leaves with the update, so its signature does not stand in for GB's
+            expect(clusterIssuesAt(twoDaysEarly, earlyUpdate([approved('GA'), approved('GC')]))).toEqual({})
+        })
+
+        test('it is none before the minimum date the operators signed', () => {
+            const configData = earlyUpdate([approved('GA'), approved('GB')], {minDate: twoDaysEarly + 1000})
+            expect(clusterIssuesAt(twoDaysEarly, configData)).toEqual({})
+            expect(Object.keys(clusterIssuesAt(twoDaysEarly + 1000, configData))).toEqual(['CLUSTER_UPDATE_ISSUE'])
+        })
+
+        test('an update that does not allow it is none before its switch time, whoever signed', () => {
+            const configData = earlyUpdate([approved('GA'), approved('GB')], {allowEarlySubmission: false})
+            expect(clusterIssuesAt(twoDaysEarly, configData)).toEqual({})
+        })
+
+        test('past its switch time it reads as any update that is late', () => {
+            const issues = clusterIssuesAt(switchTime + 1, earlyUpdate([approved('GA'), approved('GB')]))
+            expect(issues.CLUSTER_UPDATE_ISSUE.message).toMatch(/^The approved update scheduled for 2026-12-09 14:00 UTC is still not applied\. /)
+        })
+    })
+})

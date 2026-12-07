@@ -128,6 +128,14 @@ describe('swagger specification matches the code', () => {
         expect(history.responses[200].content['application/json'].schema.items.$ref).toBe('#/components/schemas/ConfigEnvelope')
     })
 
+    test('POST /config documents the optional id of the config a request votes on, and its 400 answer', () => {
+        const post = spec.paths['/config'].post
+        expect(post.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/ConfigEnvelope')
+        expect(spec.components.schemas.ConfigEnvelope.properties.id).toEqual(expect.objectContaining({type: 'string'}))
+        expect(spec.components.schemas.ConfigEnvelope.required).toBeUndefined()
+        expect(post.responses[400].content['application/json'].schema.$ref).toBe('#/components/schemas/ErrorResult')
+    })
+
     test('the gateway validation route is documented under its own path', () => {
         expect(spec.paths['/validate-gateways'].post.summary).toBe('Validate gateways')
         expect(spec.paths['/gateways'].post.summary).toBe('Post current node gateways')
