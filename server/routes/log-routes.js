@@ -52,6 +52,8 @@ function logRoutes(app) {
      * /logs/{logname}:
      *   get:
      *     summary: Download log file
+     *     description: The node sends the file whole when it fits the size a node sends at once, and its newest whole
+     *       lines otherwise. That size is 3 MiB as sent, which holds a rotated log; a node of release 0.13 sends 768 KiB.
      *     tags:
      *       - Logs
      *     parameters:
@@ -72,6 +74,11 @@ function logRoutes(app) {
      *               properties:
      *                 logFile:
      *                   type: string
+     *                   description: The content of the file, or its newest whole lines when the node cut it
+     *                 truncated:
+     *                   type: boolean
+     *                   description: True when the file was larger than a node sends at once, so logFile holds only its
+     *                     newest lines. A node before 0.13.0 sends no flag and always the whole file.
      *
      */
     registerRoute(app, 'logs/:logname', {}, async (req) => {
@@ -79,7 +86,7 @@ function logRoutes(app) {
         const node = getConnectedNode(getTargetNode(req))
         //the node checks that the bare logFileName is the file named inside the signed route binding, so a relay cannot
         //swap the file the operator asked for
-        //the node answers {logFile: <contents>} and the dashboard reads it with res.json(), so it goes out as the json
+        //the node answers {logFile: <contents>, truncated} and the dashboard reads it with res.json(), so it goes out as the json
         //it is - an octet-stream type and an attachment name built from the path parameter only mislabelled it
         return await node.send({
             type: MessageTypes.LOG_FILE_REQUEST,
