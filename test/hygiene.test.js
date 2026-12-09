@@ -161,6 +161,14 @@ describe('swagger specification matches the code', () => {
         expect(spec.paths['/log/{logname}']).toBeUndefined()
     })
 
+    test('the log download documents the answer a node gives: the file, and the flag of a file it cut', () => {
+        const {properties} = spec.paths['/logs/{logname}'].get.responses[200].content['application/json'].schema
+        expect(Object.keys(properties)).toEqual(['logFile', 'truncated'])
+        expect(properties.logFile.type).toBe('string')
+        expect(properties.truncated.type).toBe('boolean')
+        expect(properties.truncated.description).toMatch(/newest lines/)
+    })
+
     test('subscription responses document lastCharge and the owner route returns a list of them', () => {
         expect(spec.components.schemas.Subscription.properties.lastCharge).toEqual(expect.objectContaining({type: 'integer'}))
         const owner = spec.paths['/subscriptions/{contractId}/owner/{owner}'].get

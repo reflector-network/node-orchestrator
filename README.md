@@ -72,7 +72,7 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | `GET /statistics/data-fetch` | signed | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers |
 | `GET /metrics` | signed | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
 | `GET /logs` | signed | log file names of the caller's node |
-| `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile}`. The node sends the whole file in one WebSocket frame, capped at 4 MiB, which covers the node's 2 MiB rotated logs with room for JSON escaping. A larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
+| `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
 | `GET /settings/node`, `POST /settings/node` | signed | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls` and an optional `challenge`, nothing else |
 | `POST /validate-gateways` | signed | body `{urls, validationKey}`, at most 20 URLs |
@@ -93,8 +93,8 @@ The WebSocket server shares the HTTP port. A client that sends a `pubkey` header
 list and answer a signed challenge within 10 s. Nodes also send `app: node`; a newer node connection for the same key
 replaces the older one. Connections without a `pubkey` header are anonymous and receive configuration broadcasts only,
 stripped of `clusterSecret`, node URLs and signatures. Frames from anonymous clients are capped at 1 MiB. An upgrade
-that names a registered node key gets 4 MiB, because a node answers a log file request with the whole file in one
-frame. A request
+that names a registered node key gets 4 MiB, because a node answers a log file request in one frame of up to 3 MiB.
+A request
 waiting on a connection that closes fails at once rather than at its deadline.
 
 Connections are capped as follows:
