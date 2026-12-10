@@ -75,7 +75,7 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
 | `GET /settings/node`, `POST /settings/node` | signed | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls` and an optional `challenge`, nothing else |
-| `POST /validate-gateways` | signed | body `{urls, validationKey}`, at most 20 URLs |
+| `POST /validate-gateways` | signed | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey`; at most 10 URLs |
 | `GET /subscriptions/:contractId/:id`, `GET /subscriptions/:contractId/owner/:owner` | none | cached subscriptions of a subscriptions contract in the current config |
 | `/loki-proxy/...` | token or signed | see below |
 | `/api-docs` | none | Swagger UI; mounted only when `NODE_ENV=development` (`npm run dev`) or `ENABLE_SWAGGER=true`, so any other launch leaves it out |
@@ -258,6 +258,25 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
 - Gateway URLs submitted to `POST /validate-gateways` are probed under egress guards: only `http` and `https`, no
   private, loopback, link-local or other reserved addresses (checked again at connect time), no redirects, no proxy, a
   1 MiB response cap and a 5 s deadline per request, and 30 s for the whole request.
+- A gateway holds one of two keys of the node. An old gateway (before 1.1.0) holds `validationKey` (key 1) and reads it
+  from the `x-gateway-validation` header. A new gateway (1.1.0 and later) holds `signingKey` (key 2), takes only
+  requests signed with it and signs its answers; key 2 is never sent. With `signingKey` in the body, each gateway gets
+  a signed probe first, and only an answer the gateway signed counts. A gateway that answers it with a `407`, or with
+  an answer that does not carry a valid signature (an old gateway started without a key signs nothing), is probed
+  again with key 1 in the header. One that refuses key 1 as well is `unreachable` with `Gateway refused both keys: the
+  key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again
+  with the current script`. A refusal of a signed request is not signed, so it could be made up to obtain key 1. With
+  `adding: true`, which needs `signingKey`, the probes are therefore signed only and key 1 is never sent: a gateway
+  that does not take them is `unreachable` with `Gateway did not take a signed request: it is older than 1.1.0, the
+  key is wrong, or its clock is more than 2 minutes off`. Without `signingKey`, which is what earlier dashboards send,
+  both probes carry key 1 in the header.
+- A gateway that passes both probes with key 1, with or without `signingKey`, is `outdated`: `Gateway runs <version>;
+  1.1.0 or later is needed. Create it again with the current script of the admin dashboard`, or, when it reports
+  1.1.0 or later, `Gateway takes the key in a header, which a gateway from 1.1.0 on refuses. Create it again with the
+  current script of the admin dashboard`. A gateway from 1.1.0 on takes signed requests only, so a new image started
+  with the old key does not work. A gateway that passes the signed probes and reports a version below 1.1.0 is
+  `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream request)
+  and `healthy`.
 - Soroban RPC and Horizon clients use a 15 s request timeout; a request that fails moves on to the next configured
   URL. Each URL list starts at the URL that answered last; that preference expires ten minutes after it was set, so the
   configured order, primary first, is tried again.

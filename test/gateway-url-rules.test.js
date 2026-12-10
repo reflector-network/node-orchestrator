@@ -89,10 +89,11 @@ function post(server, path, body) {
     })
 }
 
-//each route with the body it needs besides the urls
+//each route with the body it needs besides the urls. The validation body carries both keys, as the dashboard sends
+//them: without the signing key every gateway that answers has taken the key in a header and is reported outdated
 const routes = [
     ['/gateways', urls => ({urls, challenge: 'c1'})],
-    ['/validate-gateways', urls => ({urls, validationKey: 'k1'})]
+    ['/validate-gateways', urls => ({urls, validationKey: 'k1', signingKey: 'k2'})]
 ]
 
 const queryRule = 'must not contain a query string or a fragment'
