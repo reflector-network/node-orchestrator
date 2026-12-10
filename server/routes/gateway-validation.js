@@ -15,6 +15,9 @@ const binanceTimeUrl = 'https://api.binance.com/api/v3/time'
 //the first gateway release that checks where it connects, bounds its work and takes signed requests. A gateway keeps
 //running the image it was created with, so an older one is reported until its operator replaces the container
 const minGatewayVersion = '1.1.0'
+//the first node release that signs its gateway requests. A new gateway takes signed requests only, so a node below this
+//would be refused by it and lose part of its price requests
+const minNodeVersionForNewGateways = '0.14.0'
 
 /**
  * @param {any} version - version text
@@ -41,6 +44,18 @@ function isVersionBelow(version, minimum) {
             return actual[i] < required[i]
     }
     return false
+}
+
+/**
+ * Refuse adding a gateway for a node that cannot sign its requests to it.
+ * @param {string|undefined} version - the last version the node reported; undefined when it never reported one, which
+ *  is the first setup of a node and is not refused
+ * @returns {void}
+ * @throws {HttpError} 400 naming the version the node reported
+ */
+function checkNodeVersionForAdding(version) {
+    if (typeof version === 'string' && isVersionBelow(version, minNodeVersionForNewGateways))
+        throw badRequest(`Update the node to ${minNodeVersionForNewGateways} or later before adding a gateway: a new gateway takes signed requests only, and the node reports ${version}`)
 }
 
 //each rule of validateGatewayUrl, told apart by the message it throws and answered with a fixed string of its own:
@@ -201,6 +216,11 @@ async function validateGateway(address, keys = {}, signal, adding = false) {
             //it took key 1, which a gateway of the version it names refuses: that answer is not signed and proves nothing
             info.status = 'outdated'
             info.error = `Gateway takes the key in a header, which a gateway from ${minGatewayVersion} on refuses. Create it again with the current script of the admin dashboard`
+        } else if (isOld && signingKey === undefined) {
+            //a caller without key 2 runs a dashboard released before it, whose script makes a gateway with key 1 that a
+            //new gateway refuses: the operator has to update the node and reload the page before replacing anything
+            info.status = 'outdated'
+            info.error = `Gateway runs ${info.version} and keeps working. To replace it, update the node to ${minNodeVersionForNewGateways} or later and reload the admin dashboard to get the new script`
         } else if (isOld) {
             //it works, and it still lacks the fixes of the releases after it
             info.status = 'outdated'
@@ -248,6 +268,8 @@ module.exports = {
     validateGateways,
     isVersionBelow,
     minGatewayVersion,
+    minNodeVersionForNewGateways,
+    checkNodeVersionForAdding,
     maxGatewaysPerRequest,
     totalValidationBudget
 }

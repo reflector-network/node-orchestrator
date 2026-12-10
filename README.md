@@ -75,7 +75,7 @@ leading slash, then `?`, then the query string with `nonce` added and the keys s
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
 | `GET /settings/node`, `POST /settings/node` | signed | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls` and an optional `challenge`, nothing else |
-| `POST /validate-gateways` | signed | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey`; at most 10 URLs |
+| `POST /validate-gateways` | signed | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey` and is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
 | `GET /subscriptions/:contractId/:id`, `GET /subscriptions/:contractId/owner/:owner` | none | cached subscriptions of a subscriptions contract in the current config |
 | `/loki-proxy/...` | token or signed | see below |
 | `/api-docs` | none | Swagger UI; mounted only when `NODE_ENV=development` (`npm run dev`) or `ENABLE_SWAGGER=true`, so any other launch leaves it out |
@@ -270,13 +270,21 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   that does not take them is `unreachable` with `Gateway did not take a signed request: it is older than 1.1.0, the
   key is wrong, or its clock is more than 2 minutes off`. Without `signingKey`, which is what earlier dashboards send,
   both probes carry key 1 in the header.
-- A gateway that passes both probes with key 1, with or without `signingKey`, is `outdated`: `Gateway runs <version>;
-  1.1.0 or later is needed. Create it again with the current script of the admin dashboard`, or, when it reports
-  1.1.0 or later, `Gateway takes the key in a header, which a gateway from 1.1.0 on refuses. Create it again with the
-  current script of the admin dashboard`. A gateway from 1.1.0 on takes signed requests only, so a new image started
-  with the old key does not work. A gateway that passes the signed probes and reports a version below 1.1.0 is
-  `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream request)
-  and `healthy`.
+- A gateway is added only for a node of 0.14.0 or later, the first release that signs its requests. With `adding: true`
+  the route reads the last version the caller's node reported (kept in memory, also across rounds the node misses) and,
+  when it is below 0.14.0, answers 400 `Update the node to 0.14.0 or later before adding a gateway: a new gateway takes
+  signed requests only, and the node reports <version>` before any probe is sent. A node that never reported a version
+  is not refused: that is the first setup of a node.
+- A gateway that passes both probes with key 1 is `outdated`. When it reports a version below 1.1.0, the text with
+  `signingKey` is `Gateway runs <version>; 1.1.0 or later is needed. Create it again with the current script of the
+  admin dashboard`. Without `signingKey` the caller runs a dashboard released before this check, whose script makes a
+  gateway with key 1, so the text is `Gateway runs <version> and keeps working. To replace it, update the node to
+  0.14.0 or later and reload the admin dashboard to get the new script`. When it reports 1.1.0 or later, the text,
+  with or without `signingKey`, is `Gateway takes the key in a header, which a gateway from 1.1.0 on refuses. Create it
+  again with the current script of the admin dashboard`. A gateway from 1.1.0 on takes signed requests only, so a new
+  image started with the old key does not work. A gateway that passes the signed probes and reports a version below
+  1.1.0 is `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream
+  request) and `healthy`.
 - Soroban RPC and Horizon clients use a 15 s request timeout; a request that fails moves on to the next configured
   URL. Each URL list starts at the URL that answered last; that preference expires ten minutes after it was set, so the
   configured order, primary first, is tried again.

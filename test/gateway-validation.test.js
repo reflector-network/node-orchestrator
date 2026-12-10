@@ -14,7 +14,7 @@ jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn
 
 const logger = require('../logger')
 const {safeGetJson} = require('../utils/safe-request')
-const {validateGatewaysBody, validateGateway, validateGateways, minGatewayVersion, isVersionBelow} = require('../server/routes/gateway-validation')
+const {validateGatewaysBody, validateGateway, validateGateways, minGatewayVersion, isVersionBelow, checkNodeVersionForAdding} = require('../server/routes/gateway-validation')
 
 function startServer(handler) {
     return new Promise(resolve => {
@@ -47,6 +47,8 @@ const keys = {validationKey: 'key-1', signingKey: 'key-2'}
 const refusal = '{"error":"Request validation failed. Please check your authorization key."}'
 
 const outdatedText = 'Gateway runs 1.0.7; 1.1.0 or later is needed. Create it again with the current script of the admin dashboard'
+//for a caller that sent no key 2: the released dashboard, whose script still makes a gateway with key 1
+const keepsWorkingText = 'Gateway runs 1.0.7 and keeps working. To replace it, update the node to 0.14.0 or later and reload the admin dashboard to get the new script'
 const bothKeysText = 'Gateway refused both keys: the key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again with the current script'
 const addingText = 'Gateway did not take a signed request: it is older than 1.1.0, the key is wrong, or its clock is more than 2 minutes off'
 const headerText = 'Gateway takes the key in a header, which a gateway from 1.1.0 on refuses. Create it again with the current script of the admin dashboard'
@@ -665,9 +667,10 @@ describe('a signed probe first, key 1 only after it was refused', () => {
     test('without a signing key the gateways are probed with key 1, as before', async () => {
         const seen = []
         const result = await withServer(oldGateway(seen), async url => (await validateGateways([url], {validationKey: 'key-1'}))[url])
-        //the same advice as with a signing key: a gateway from 1.1.0 on takes signed requests only, so a new image
-        //with the old key is not enough
-        expect(result).toEqual({status: 'outdated', version: '1.0.7', error: outdatedText})
+        //a caller without key 2 runs the released dashboard, whose script makes a gateway with key 1 that a new image
+        //refuses: so the advice is to update the node and reload the page first, never to use that script
+        expect(result).toEqual({status: 'outdated', version: '1.0.7', error: keepsWorkingText})
+        expect(result.error).not.toContain('current script')
         expect(seen).toHaveLength(2)
         for (const headers of seen) {
             expect(headers['x-gateway-validation']).toBe('key-1')
@@ -739,5 +742,17 @@ describe('validateGateways', () => {
         } finally {
             await new Promise(resolve => server.close(resolve))
         }
+    })
+})
+
+describe('the node version needed to add a gateway', () => {
+    test('adding is refused for a node below 0.14.0, and the answer names what it reported', () => {
+        for (const version of ['0.13.2', '0.9.0', 'dev'])
+            expect(() => checkNodeVersionForAdding(version)).toThrow(`Update the node to 0.14.0 or later before adding a gateway: a new gateway takes signed requests only, and the node reports ${version}`)
+    })
+
+    test('adding is not refused for 0.14.0 and later, a release candidate of it, or a node with no version on record', () => {
+        for (const version of ['0.14.0', '0.14.0-rc3', 'v0.14.1', '1.0.0', undefined])
+            expect(() => checkNodeVersionForAdding(version)).not.toThrow()
     })
 })

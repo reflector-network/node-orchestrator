@@ -27,7 +27,9 @@ const nodeChannel = {
 }
 
 const updated = []
+const mockVersions = {}
 jest.mock('../domain/container', () => ({
+    statisticsManager: {getLastNodeVersion: pubkey => mockVersions[pubkey]},
     configManager: {hasNode: () => true},
     connectionManager: {getNodeConnection: () => nodeChannel},
     appConfig: {whitelist: ['*'], monitoringKey: 'GMONITOR'},
@@ -139,6 +141,28 @@ describe('forwarding routes check their body shape', () => {
 
         expect((await post(app, '/gateways?node=GTARGET', body, signedFor)).status).toBe(200)
         expect(sent[0].data.data.path).toBe(`gateways?node=GTARGET&nonce=${nonce}`)
+    })
+
+    test('POST /validate-gateways with adding refuses a node below 0.14.0 before any probe is sent', async () => {
+        const dns = require('dns')
+        const lookup = jest.spyOn(dns, 'lookup')
+        const httpRequest = jest.spyOn(http, 'request')
+        const httpsRequest = jest.spyOn(require('https'), 'request')
+        mockVersions[keypair.publicKey()] = '0.13.2'
+        try {
+            const res = await post(app, '/validate-gateways', {urls: ['http://gateway.example.com'], validationKey: 'k1', signingKey: 'k2', adding: true})
+
+            expect(res.status).toBe(400)
+            expect(JSON.parse(res.body).error).toContain('the node reports 0.13.2')
+            expect(res.body).not.toContain('gateway.example.com')
+            expect(lookup).not.toHaveBeenCalled()
+            expect(httpsRequest).not.toHaveBeenCalled()
+            //the one http request is the test's own, to the app under test
+            expect(httpRequest).toHaveBeenCalledTimes(1)
+        } finally {
+            delete mockVersions[keypair.publicKey()]
+            jest.restoreAllMocks()
+        }
     })
 
     test('POST /validate-gateways refuses a body without the validation key', async () => {

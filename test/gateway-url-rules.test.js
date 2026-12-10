@@ -230,4 +230,27 @@ describe('POST /gateways and /validate-gateways refuse the gateway urls a node r
         expect(res.status).toBe(200)
         expect(sent[0].data.data.urls).toEqual(['https://Gateway.Example.com/'])
     })
+
+    test('POST /validate-gateways answers the released dashboard, which sends key 1 only, without a signed request', async () => {
+        //an old gateway: its root reports 1.0.7, and its /gateway route proxies the upstream time
+        safeGetJson.mockImplementationOnce(() => Promise.resolve({version: '1.0.7'}))
+        const url = 'http://93.184.216.1:8080'
+        const res = await post(app, '/validate-gateways', {urls: [url], validationKey: 'k1'})
+
+        expect(res.status).toBe(200)
+        expect(JSON.parse(res.body)).toEqual({
+            [url]: {
+                status: 'outdated',
+                version: '1.0.7',
+                error: 'Gateway runs 1.0.7 and keeps working. To replace it, update the node to 0.14.0 or later and reload the admin dashboard to get the new script'
+            }
+        })
+        expect(res.body).not.toContain('k1')
+        //both probes carry key 1 in the header, as the released orchestrator sent them, and neither is signed
+        expect(safeGetJson).toHaveBeenCalledTimes(2)
+        for (const [, options] of safeGetJson.mock.calls) {
+            expect(options.headers).toEqual({'x-gateway-validation': 'k1'})
+            expect(options.gatewaySignature).toBeUndefined()
+        }
+    })
 })

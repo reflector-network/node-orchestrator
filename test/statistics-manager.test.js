@@ -171,6 +171,28 @@ describe('__requestStatistics isolation', () => {
         expect(statisticsManager.__statistics.currentTimestamp).toBeGreaterThan(0)
         expect(container.notificationsManager.flush).toHaveBeenCalled()
     })
+
+    test('the last version a node reported is kept when it misses a round', async () => {
+        const answering = {GA: channelReturning({currentTime: Date.now(), version: '0.14.0', oracleStatistics: {}}), GB: null}
+        container.connectionManager.getNodeConnection = pubkey => answering[pubkey]
+        await statisticsManager.__requestStatistics()
+        answering.GA = null
+        await statisticsManager.__requestStatistics()
+
+        expect(statisticsManager.__statistics.nodeStatistics.GA).toBeNull()
+        expect(statisticsManager.getLastNodeVersion('GA')).toBe('0.14.0')
+        expect(statisticsManager.getLastNodeVersion('GB')).toBeUndefined()
+    })
+
+    test('a version that is not a string is not recorded', async () => {
+        const channels = {GA: channelReturning({currentTime: Date.now(), version: 14, oracleStatistics: {}}), GB: channelReturning({currentTime: Date.now(), oracleStatistics: {}})}
+        container.connectionManager.getNodeConnection = pubkey => channels[pubkey]
+        statisticsManager.__lastNodeVersions.clear()
+        await statisticsManager.__requestStatistics()
+
+        expect(statisticsManager.getLastNodeVersion('GA')).toBeUndefined()
+        expect(statisticsManager.getLastNodeVersion('GB')).toBeUndefined()
+    })
 })
 
 //Every node below talks to the round through a real ChannelBase: the request goes out through send() with its 5 s
