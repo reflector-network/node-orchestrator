@@ -13,7 +13,7 @@ jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn
 
 const logger = require('../logger')
 const {safeGetJson} = require('../utils/safe-request')
-const {validateGatewaysBody, validateGateway, validateGateways} = require('../server/routes/gateway-validation')
+const {validateGatewaysBody, validateGateway, validateGateways, minGatewayVersion, isVersionBelow} = require('../server/routes/gateway-validation')
 
 function startServer(handler) {
     return new Promise(resolve => {
@@ -196,6 +196,63 @@ describe('safeGetJson', () => {
             await new Promise(resolve => proxy.close(resolve))
             await new Promise(resolve => gateway.close(resolve))
         }
+    })
+})
+
+describe('gateway versions', () => {
+    /**
+     * @param {string} version - version the gateway reports
+     * @param {boolean} [proxies] - whether its /gateway route answers
+     * @returns {Promise<object>} the validation result for a gateway of that version
+     */
+    async function validateVersion(version, proxies = true) {
+        const server = await startServer((req, res) => {
+            res.setHeader('content-type', 'application/json')
+            if (req.url.startsWith('/gateway'))
+                return res.end(proxies ? '{"serverTime":1700000000}' : '{}')
+            res.end(JSON.stringify({ok: 1, version}))
+        })
+        try {
+            return await validateGateway(urlOf(server), 'k1')
+        } finally {
+            await new Promise(resolve => server.close(resolve))
+        }
+    }
+
+    test('a gateway below the minimum version that passes both probes is outdated, and the answer names both versions', async () => {
+        expect(minGatewayVersion).toBe('1.1.0')
+        expect(await validateVersion('1.0.7')).toEqual({
+            status: 'outdated',
+            version: '1.0.7',
+            error: 'Gateway runs 1.0.7; 1.1.0 or later is needed. Replace its container with a current image'
+        })
+    })
+
+    test('the minimum version, a later one and a pre-release of the minimum are healthy', async () => {
+        for (const version of ['1.1.0', '1.1.0-rc.1', '1.4.2', '2.0.0'])
+            expect(await validateVersion(version)).toEqual({status: 'healthy', version})
+    })
+
+    test('a version that cannot be read counts as below the minimum', async () => {
+        expect((await validateVersion('latest')).status).toBe('outdated')
+    })
+
+    test('a gateway that fails a probe is reported for that, whatever its version', async () => {
+        expect(await validateVersion('1.0.7', false)).toEqual({
+            status: 'alive',
+            version: '1.0.7',
+            error: 'Gateway did not proxy the upstream request'
+        })
+    })
+
+    test('versions are compared by their first three numbers', () => {
+        expect(isVersionBelow('1.0.7', '1.1.0')).toBe(true)
+        expect(isVersionBelow('1.9.0', '1.10.0')).toBe(true)
+        expect(isVersionBelow('1.10.0', '1.9.0')).toBe(false)
+        expect(isVersionBelow('1.1.0', '1.1.0')).toBe(false)
+        expect(isVersionBelow('v1.1.0', '1.1.0')).toBe(false)
+        for (const unreadable of [undefined, null, '', '1.1', 110])
+            expect(isVersionBelow(unreadable, '1.1.0')).toBe(true)
     })
 })
 
