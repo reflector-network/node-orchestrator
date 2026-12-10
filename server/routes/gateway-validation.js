@@ -12,6 +12,36 @@ const totalValidationBudget = requestTimeout * 6
 const maxValidationKeyLength = 256
 const maxVersionLength = 64
 const binanceTimeUrl = 'https://api.binance.com/api/v3/time'
+//the first gateway release that checks where it connects, bounds its work and takes signed requests. A gateway keeps
+//running the image it was created with, so an older one is reported until its operator replaces the container
+const minGatewayVersion = '1.1.0'
+
+/**
+ * @param {any} version - version text
+ * @returns {number[]|null} its first three numbers, or null when it does not start with three
+ */
+function versionNumbers(version) {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(typeof version === 'string' ? version : '')
+    return match ? match.slice(1).map(Number) : null
+}
+
+/**
+ * Compares the first three numbers of two versions, so `1.1.0-rc.1` counts as `1.1.0`.
+ * @param {any} version - version a gateway reported
+ * @param {string} minimum - lowest acceptable version
+ * @returns {boolean} true when the version is lower than the minimum, or cannot be read
+ */
+function isVersionBelow(version, minimum) {
+    const actual = versionNumbers(version)
+    const required = versionNumbers(minimum)
+    if (!actual)
+        return true
+    for (let i = 0; i < 3; i++) {
+        if (actual[i] !== required[i])
+            return actual[i] < required[i]
+    }
+    return false
+}
 
 //each rule of validateGatewayUrl, told apart by the message it throws and answered with a fixed string of its own:
 //the thrown message can carry the scheme or the host, and the answer must not echo any part of the url
@@ -110,6 +140,12 @@ async function validateGateway(address, validationKey, signal) {
             throw error
         }
         info.status = 'healthy'
+        //it works, and it still lacks the fixes of the releases after it: the dashboard shows any status other than
+        //healthy as a warning with this text
+        if (isVersionBelow(info.version, minGatewayVersion)) {
+            info.status = 'outdated'
+            info.error = `Gateway runs ${info.version}; ${minGatewayVersion} or later is needed. Replace its container with a current image`
+        }
     } catch (e) {
         //the host and a reason, never e.message: on the ssrf path that message names the private address the lookup
         //returned, which is precisely what a probe of an internal network is trying to read back
@@ -144,4 +180,13 @@ async function validateGateways(urls, validationKey, budget = totalValidationBud
     return result
 }
 
-module.exports = {checkGatewayUrls, validateGatewaysBody, validateGateway, validateGateways, maxGatewaysPerRequest, totalValidationBudget}
+module.exports = {
+    checkGatewayUrls,
+    validateGatewaysBody,
+    validateGateway,
+    validateGateways,
+    isVersionBelow,
+    minGatewayVersion,
+    maxGatewaysPerRequest,
+    totalValidationBudget
+}
