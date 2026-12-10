@@ -77,10 +77,11 @@ function checkGatewayUrls(urls) {
 /**
  * Validate the POST /validate-gateways body before anything reaches the network
  * @param {any} body - request body
- * @returns {{urls: string[], validationKey: string}} deduplicated urls in submission order
+ * @returns {{urls: string[], validationKey: string, signingKey: string, adding: boolean}} deduplicated urls in
+ * submission order, key 1, key 2 (undefined when the caller sent none), and whether the gateways are about to be added
  */
 function validateGatewaysBody(body) {
-    const {urls, validationKey} = body || {}
+    const {urls, validationKey, signingKey, adding = false} = body || {}
     if (!Array.isArray(urls))
         throw badRequest('urls must be an array')
     if (urls.length > maxGatewaysPerRequest)
@@ -91,9 +92,17 @@ function validateGatewaysBody(body) {
     //so a body that may leave it out is a body the /gateways allowed-keys check accepts and forwards
     if (typeof validationKey !== 'string' || !validationKey || validationKey.length > maxValidationKeyLength)
         throw badRequest('validationKey must be a non-empty string')
+    //optional, so the released dashboard, which sends key 1 only, gets the probes it always got
+    if (signingKey !== undefined && (typeof signingKey !== 'string' || !signingKey || signingKey.length > maxValidationKeyLength))
+        throw badRequest('signingKey must be a non-empty string')
+    if (typeof adding !== 'boolean')
+        throw badRequest('adding must be a boolean')
+    //a gateway being added has to prove it holds key 2, and without key 2 there is nothing to prove it with
+    if (adding && signingKey === undefined)
+        throw badRequest('signingKey is required when a gateway is added')
     //a url every node would refuse is refused here as well, rather than probed and reported healthy
     checkGatewayUrls(urls)
-    return {urls: [...new Set(urls)], validationKey}
+    return {urls: [...new Set(urls)], validationKey, signingKey, adding}
 }
 
 /**
@@ -111,19 +120,64 @@ function loggableHost(address) {
 }
 
 /**
+ * @param {string} message - safe reason for the caller
+ * @returns {Error}
+ */
+function refusal(message) {
+    const error = new Error(message)
+    error.safeMessage = message
+    return error
+}
+
+/**
  * Probe one gateway. Only messages this module raised itself are echoed to the caller; a transport error is logged and
  * reported as a fixed string, so the endpoint cannot be used to fingerprint internal services.
+ * With key 2 the probes are signed with it and never carry it, and only an answer the gateway signed counts: that is
+ * all a new gateway (1.1.0 and later) takes. A gateway whose answer to the signed version probe does not check, a 407
+ * or an answer without a valid signature, is asked again with key 1 in the x-gateway-validation header, the way an old
+ * gateway reads it, and one that takes key 1 is outdated. Such an answer could be made up to obtain key 1, so a gateway
+ * that is being added gets the signed probes only. Without key 2 both probes carry key 1 in the header, as they did
+ * before gateways signed.
  * @param {string} address - gateway base url
- * @param {string} [validationKey] - value of the x-gateway-validation header
+ * @param {{validationKey: string, signingKey: string}} [keys] - key 1, which goes in the header, and key 2, which signs
+ * and is never sent
  * @param {AbortSignal} [signal] - the route's budget, shared by every probe
+ * @param {boolean} [adding] - the gateway is about to be added to a node's list
  * @returns {Promise<{status: string, version: string, error: string}>}
  */
-async function validateGateway(address, validationKey, signal) {
+async function validateGateway(address, keys = {}, signal, adding = false) {
+    const {validationKey, signingKey} = keys
     const info = {status: 'unreachable'}
-    const headers = validationKey === undefined ? {} : {'x-gateway-validation': validationKey}
+    //key 1 goes in the header from the first probe only when the caller sent no key 2
+    let keyInHeader = signingKey === undefined
     try {
         validateRequestUrl(address)
-        const {version} = await safeGetJson(address + '/', {headers, signal})
+        //a gateway being added is never sent key 1, and without key 2 there is nothing else to ask it with
+        if (adding && signingKey === undefined)
+            throw refusal('signingKey is required when a gateway is added')
+        //what is signed is the path and query as they are sent, below the gateway's own base path
+        const basePath = new URL(address).pathname.replace(/\/+$/, '')
+        const probe = url => {
+            if (keyInHeader)
+                return safeGetJson(url, {signal, headers: validationKey === undefined ? {} : {'x-gateway-validation': validationKey}})
+            const sent = new URL(url)
+            const target = sent.pathname.slice(basePath.length) + sent.search
+            return safeGetJson(url, {signal, gatewaySignature: {key: signingKey, target}})
+        }
+        const {version} = await probe(address + '/').catch(e => {
+            //an answer that does not check may come from an old gateway; no answer at all says nothing about the gateway
+            if (keyInHeader || e.gatewayStatus === undefined)
+                throw e
+            if (adding)
+                throw refusal(`Gateway did not take a signed request: it is older than ${minGatewayVersion}, the key is wrong, or its clock is more than 2 minutes off`)
+            keyInHeader = true
+            return probe(address + '/').catch(header => {
+                //a new gateway refuses key 1, and an old one refuses another key 1; neither tells which key is wrong
+                if (header.response?.status === 407)
+                    throw refusal('Gateway refused both keys: the key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again with the current script')
+                throw header
+            })
+        })
         //a host that merely answers 200 is not a gateway: the version is what the gateway contract promises, and
         //reporting one alive without it turns the status into a liveness report for any public host
         if (typeof version !== 'string' || !version) {
@@ -133,18 +187,24 @@ async function validateGateway(address, validationKey, signal) {
         }
         info.version = version.slice(0, maxVersionLength)
         info.status = 'alive'
-        const {serverTime} = await safeGetJson(address + '/gateway?url=' + encodeURIComponent(binanceTimeUrl), {headers, signal})
+        const {serverTime} = await probe(address + '/gateway?url=' + encodeURIComponent(binanceTimeUrl))
         if (!serverTime) {
             const error = new Error('Gateway did not proxy the upstream time request')
             error.safeMessage = 'Gateway did not proxy the upstream request'
             throw error
         }
         info.status = 'healthy'
-        //it works, and it still lacks the fixes of the releases after it: the dashboard shows any status other than
-        //healthy as a warning with this text
-        if (isVersionBelow(info.version, minGatewayVersion)) {
+        //the dashboard shows any status other than healthy as a warning with its text. A gateway from 1.1.0 on takes
+        //signed requests only, so a new image with the old key is not enough: the advice is to create it again
+        const isOld = isVersionBelow(info.version, minGatewayVersion)
+        if (keyInHeader && validationKey !== undefined && !isOld) {
+            //it took key 1, which a gateway of the version it names refuses: that answer is not signed and proves nothing
             info.status = 'outdated'
-            info.error = `Gateway runs ${info.version}; ${minGatewayVersion} or later is needed. Replace its container with a current image`
+            info.error = `Gateway takes the key in a header, which a gateway from ${minGatewayVersion} on refuses. Create it again with the current script of the admin dashboard`
+        } else if (isOld) {
+            //it works, and it still lacks the fixes of the releases after it
+            info.status = 'outdated'
+            info.error = `Gateway runs ${info.version}; ${minGatewayVersion} or later is needed. Create it again with the current script of the admin dashboard`
         }
     } catch (e) {
         //the host and a reason, never e.message: on the ssrf path that message names the private address the lookup
@@ -159,11 +219,12 @@ async function validateGateway(address, validationKey, signal) {
  * Probe every gateway under one wall-clock budget, so the route is bounded however many urls are supplied. A url whose
  * turn never comes reports a timed-out status like any other failure rather than failing the whole request.
  * @param {string[]} urls - deduplicated gateway base urls
- * @param {string} [validationKey] - value of the x-gateway-validation header
+ * @param {{validationKey: string, signingKey: string}} [keys] - key 1 and key 2, see validateGateway
  * @param {number} [budget] - total budget for the route in milliseconds
+ * @param {boolean} [adding] - the gateways are about to be added to a node's list, see validateGateway
  * @returns {Promise<object>} validation result keyed by url
  */
-async function validateGateways(urls, validationKey, budget = totalValidationBudget) {
+async function validateGateways(urls, keys, budget = totalValidationBudget, adding = false) {
     const controller = new AbortController()
     const deadline = setTimeout(
         () => controller.abort(timeoutError(`Gateway validation exceeded ${budget}ms`, 'Gateway validation timed out')),
@@ -172,7 +233,7 @@ async function validateGateways(urls, validationKey, budget = totalValidationBud
     const result = {}
     try {
         for (const url of urls) {
-            result[url] = await validateGateway(url, validationKey, controller.signal)
+            result[url] = await validateGateway(url, keys, controller.signal, adding)
         }
     } finally {
         clearTimeout(deadline)

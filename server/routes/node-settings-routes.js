@@ -3,7 +3,7 @@ const {registerRoute} = require('../route')
 const MessageTypes = require('../ws/handlers/message-types')
 const {badRequest} = require('../errors')
 const {getConnectedNode} = require('./node-relay')
-const {checkGatewayUrls, validateGatewaysBody, validateGateways} = require('./gateway-validation')
+const {checkGatewayUrls, validateGatewaysBody, validateGateways, totalValidationBudget} = require('./gateway-validation')
 
 //a POST /validate-gateways body is {urls, validationKey}: it must not pass the POST /gateways shape check, because
 //the forwarded message would then clear the node's challenge with `challenge: undefined`. The check only holds because
@@ -156,6 +156,13 @@ function settingsRoutes(app) {
      *                   type: string
      *               validationKey:
      *                 type: string
+     *                 description: Key 1. Sent in the x-gateway-validation header, and with signingKey only to a gateway that refused a signed probe; never when adding
+     *               signingKey:
+     *                 type: string
+     *                 description: Key 2, at most 256 characters. The probes are signed with it first, and it is never sent. Without it both probes carry key 1 in the header
+     *               adding:
+     *                 type: boolean
+     *                 description: The gateways are about to be added. Needs signingKey; only a gateway that takes the signed probes passes, and key 1 is never sent
      *             required: [urls, validationKey]
      *     responses:
      *       200:
@@ -167,8 +174,8 @@ function settingsRoutes(app) {
      *
      */
     registerRoute(app, 'validate-gateways', {method: 'post'}, (req) => {
-        const {urls, validationKey} = validateGatewaysBody(req.body)
-        return validateGateways(urls, validationKey)
+        const {urls, validationKey, signingKey, adding} = validateGatewaysBody(req.body)
+        return validateGateways(urls, {validationKey, signingKey}, totalValidationBudget, adding)
     })
 }
 

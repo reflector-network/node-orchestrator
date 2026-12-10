@@ -3,6 +3,7 @@ const http = require('http')
 const https = require('https')
 const {default: axios} = require('axios')
 const {resolveAndValidate, isPrivateIP} = require('./ssrf-validator')
+const {signRequest, verifyAnswer, parseBody} = require('./gateway-signature')
 
 const requestTimeout = 5000
 const maxResponseSize = 1024 * 1024
@@ -70,12 +71,16 @@ function asSafeError(error, signal) {
  * GET a caller-supplied URL under egress guards: the host is validated, a redirect is an error
  * rather than something to follow, the response body is capped and the whole request has a deadline.
  * @param {string} url - absolute http(s) url
- * @param {{headers: object, timeout: number, signal: AbortSignal}} [options] - request headers, deadline in
- * milliseconds, and an outer budget to share
+ * @param {{headers: object, timeout: number, signal: AbortSignal, gatewaySignature: {key: string, target: string}}} [options] -
+ * request headers, deadline in milliseconds, an outer budget to share, and, for a gateway, the key to sign the request
+ * with instead of sending it, together with the path and query below the gateway's base url. With it, only an answer
+ * the gateway signed is accepted; an unverified one fails with `gatewayStatus` set to its status
  * @returns {Promise<any>} parsed json body
  */
 async function safeGetJson(url, options = {}) {
-    const {headers = {}, timeout = requestTimeout, signal} = options
+    const {timeout = requestTimeout, signal, gatewaySignature} = options
+    const signed = gatewaySignature ? signRequest(gatewaySignature.key, 'GET', gatewaySignature.target) : null
+    const headers = {...options.headers, ...signed}
     //axios' `timeout` is a socket-inactivity timer, not a deadline: a host that trickles one byte at a time resets it
     //for as long as it likes. This wall-clock deadline is what bounds the request, and it is armed before the lookup,
     //so resolution, connect and read share one budget instead of each getting its own
@@ -104,15 +109,30 @@ async function safeGetJson(url, options = {}) {
             maxRedirects: 0,
             maxContentLength: maxResponseSize,
             maxBodyLength: maxResponseSize,
-            responseType: 'json',
+            //a signed answer is verified over its bytes
+            responseType: signed ? 'arraybuffer' : 'json',
             httpAgent,
             httpsAgent,
             //this client pins the address it validated onto the agents above, and a proxy would take the request off
             //them and the anti-rebinding guard with it, so an HTTP_PROXY in the environment is deliberately ignored
             proxy: false,
-            //a 3xx would take the request off the validated host, so it fails here instead of being followed
-            validateStatus: status => status >= 200 && status < 300
+            //a 3xx would take the request off the validated host, so it fails here instead of being followed. A signed
+            //request lets every status through: the answer is verified first, and only then does its status count
+            validateStatus: status => signed !== null || (status >= 200 && status < 300)
         })
+        if (signed) {
+            const body = Buffer.from(response.data)
+            if (!verifyAnswer(gatewaySignature.key, signed['x-gateway-signature'], response.status, body, response.headers['x-gateway-signature'])) {
+                //made up or changed on the way, or from a gateway that does not sign: nothing in it can be relied on
+                const error = new Error(`Unverified answer with status ${response.status} from ${url}`)
+                error.safeMessage = 'Gateway answer is not signed'
+                error.gatewayStatus = response.status
+                throw error
+            }
+            if (response.status < 200 || response.status >= 300)
+                throw new Error(`Request to ${url} failed with status ${response.status}`)
+            response.data = parseBody(body)
+        }
         //responseType: 'json' asks axios for a parse, it does not guarantee one: a body that does not parse comes
         //back as raw text, and a caller reading fields off it sees undefined rather than a failure
         if (typeof response.data !== 'object' || response.data === null) {
