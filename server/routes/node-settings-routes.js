@@ -3,7 +3,7 @@ const {registerRoute} = require('../route')
 const MessageTypes = require('../ws/handlers/message-types')
 const {badRequest} = require('../errors')
 const {getConnectedNode} = require('./node-relay')
-const {checkGatewayUrls, validateGatewaysBody, validateGateways, totalValidationBudget} = require('./gateway-validation')
+const {checkGatewayUrls, checkNodeVersionForAdding, validateGatewaysBody, validateGateways, totalValidationBudget} = require('./gateway-validation')
 
 //a POST /validate-gateways body is {urls, validationKey}: it must not pass the POST /gateways shape check, because
 //the forwarded message would then clear the node's challenge with `challenge: undefined`. The check only holds because
@@ -162,7 +162,7 @@ function settingsRoutes(app) {
      *                 description: Key 2, at most 256 characters. The probes are signed with it first, and it is never sent. Without it both probes carry key 1 in the header
      *               adding:
      *                 type: boolean
-     *                 description: The gateways are about to be added. Needs signingKey; only a gateway that takes the signed probes passes, and key 1 is never sent
+     *                 description: The gateways are about to be added. Needs signingKey; only a gateway that takes the signed probes passes, and key 1 is never sent. Refused with 400 while the caller's node reports a version below 0.14.0
      *             required: [urls, validationKey]
      *     responses:
      *       200:
@@ -175,6 +175,8 @@ function settingsRoutes(app) {
      */
     registerRoute(app, 'validate-gateways', {method: 'post'}, (req) => {
         const {urls, validationKey, signingKey, adding} = validateGatewaysBody(req.body)
+        if (adding)
+            checkNodeVersionForAdding(container.statisticsManager.getLastNodeVersion(req.pubkey))
         return validateGateways(urls, {validationKey, signingKey}, totalValidationBudget, adding)
     })
 }

@@ -306,6 +306,16 @@ class StatisticsManager {
     __fetchIssueLines = {nodes: {}, cluster: []}
     __fetchIssueRecords = {nodes: {}, cluster: {}}
     __issues = {nodeIssues: {}, clusterIssues: {}, oracleIssues: {}}
+    //pubkey -> the last version the node's statistics carried, kept in memory only and across rounds the node misses
+    __lastNodeVersions = new Map()
+
+    /**
+     * @param {string} pubkey - node public key
+     * @return {string|undefined} the last version the node reported, undefined when it never reported one
+     */
+    getLastNodeVersion(pubkey) {
+        return this.__lastNodeVersions.get(pubkey)
+    }
 
     /**
      * The hour table of the data fetches, with the gateway numbers: served to cluster operators only
@@ -458,6 +468,8 @@ class StatisticsManager {
                     dataFetch[pubkey] = null
                 }
                 nodeStatistics[pubkey] = statistics
+                if (typeof statistics?.version === 'string')
+                    this.__lastNodeVersions.set(pubkey, statistics.version)
             }
             this.__gatewaysMetrics = gatewaysMetrics
 
