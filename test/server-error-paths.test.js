@@ -204,10 +204,17 @@ describe('http error paths', () => {
     })
 
     test('a claimed pubkey that is not a key is left out of the line', async () => {
-        const res = await request(port, 'GET', '/logs', {authorization: 'Bearer abc.def.ghi'})
+        const res = await request(port, 'GET', '/logs', {authorization: 'abc.def.ghi'})
 
         expect(res.status).toBe(401)
         expect(logger.warn).toHaveBeenCalledWith('Refused GET /logs -> 401: Unauthorized. Invalid nonce')
+    })
+
+    test('a session token on a signed-only route is refused with its own text', async () => {
+        const res = await request(port, 'GET', '/logs', {authorization: 'Bearer ' + '0'.repeat(64)})
+
+        expect(res.status).toBe(401)
+        expect(logger.warn).toHaveBeenCalledWith('Refused GET /logs -> 401: Unauthorized. This route needs a signed request')
     })
 
     test('a POST refused for its signature names its route and method', async () => {

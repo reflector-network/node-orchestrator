@@ -1,4 +1,5 @@
 const container = require('../../domain/container')
+const AuthMode = require('../auth-mode')
 const {registerRoute} = require('../route')
 const MessageTypes = require('../ws/handlers/message-types')
 const {badRequest} = require('../errors')
@@ -21,6 +22,7 @@ function settingsRoutes(app) {
      *     tags:
      *       - Settings
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     responses:
      *       200:
@@ -30,7 +32,7 @@ function settingsRoutes(app) {
      *             schema:
      *               $ref: '#/components/schemas/NodeSettings'
      */
-    registerRoute(app, 'settings/node', {}, (req) => {
+    registerRoute(app, 'settings/node', {authMode: AuthMode.session}, (req) => {
         const settings = container.nodeSettingsManager.get(req.pubkey)
         return settings
     })
@@ -49,6 +51,7 @@ function settingsRoutes(app) {
      *           schema:
      *             $ref: '#/components/schemas/NodeSettings'
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     responses:
      *       200:
@@ -59,7 +62,7 @@ function settingsRoutes(app) {
      *               $ref: '#/components/schemas/OkResult'
      *
      */
-    registerRoute(app, 'settings/node', {method: 'post'}, async (req) => {
+    registerRoute(app, 'settings/node', {method: 'post', authMode: AuthMode.session}, async (req) => {
         const {emails} = req.body || {}
         if (!Array.isArray(emails) || emails.some(email => typeof email !== 'string'))
             throw badRequest('emails must be an array of strings')
@@ -143,6 +146,7 @@ function settingsRoutes(app) {
      *     tags:
      *       - Settings
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     requestBody:
      *       content:
@@ -173,7 +177,7 @@ function settingsRoutes(app) {
      *               $ref: '#/components/schemas/OkResult'
      *
      */
-    registerRoute(app, 'validate-gateways', {method: 'post'}, (req) => {
+    registerRoute(app, 'validate-gateways', {method: 'post', authMode: AuthMode.session}, (req) => {
         const {urls, validationKey, signingKey, adding} = validateGatewaysBody(req.body)
         if (adding)
             checkNodeVersionForAdding(container.statisticsManager.getLastNodeVersion(req.pubkey))
