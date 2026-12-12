@@ -33,6 +33,9 @@ function configRoutes(app) {
      *         description: Initiator
      *         schema:
      *           type: string
+     *     security:
+     *       - sessionAuth: []
+     *       - ed25519Auth: []
      *     responses:
      *       200:
      *         description: Config envelopes, newest first
@@ -44,7 +47,7 @@ function configRoutes(app) {
      *                 $ref: '#/components/schemas/ConfigEnvelope'
      */
     //the route requires a registered node key, and node keys already hold clusterSecret, so there is no public view
-    registerRoute(app, 'config/history', {method: 'get'}, async (req) => await container.configManager.history(req.query))
+    registerRoute(app, 'config/history', {method: 'get', authMode: AuthMode.session}, async (req) => await container.configManager.history(req.query))
 
     /**
      * @openapi
@@ -53,6 +56,10 @@ function configRoutes(app) {
      *     summary: Get current config
      *     tags:
      *       - Config
+     *     security:
+     *       - sessionAuth: []
+     *       - ed25519Auth: []
+     *       - {}
      *     responses:
      *       200:
      *         description: Config
@@ -95,6 +102,7 @@ function configRoutes(app) {
      *           schema:
      *             $ref: '#/components/schemas/ConfigEnvelope'
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     responses:
      *       200:
@@ -113,7 +121,7 @@ function configRoutes(app) {
      *       404:
      *         description: Config not found
      */
-    registerRoute(app, 'config', {method: 'post'}, async (req) => {
+    registerRoute(app, 'config', {method: 'post', authMode: AuthMode.session}, async (req) => {
         await container.configManager.create(req.body, req.pubkey)
         return {ok: 1}
     })

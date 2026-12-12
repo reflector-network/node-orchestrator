@@ -44,6 +44,7 @@ describe('redactString', () => {
     test('masks bearer and basic credentials', () => {
         expect(redactString('authorization: Basic c2VjcmV0OnBhc3M=')).toBe('authorization: [redacted]')
         expect(redactString('authorization: Bearer abc.def-ghi')).toBe('authorization: [redacted]')
+        expect(redactString('authorization: Bearer ' + 'a1'.repeat(32))).toBe('authorization: [redacted]')
     })
 
     test('masks api keys carried in a query string', () => {

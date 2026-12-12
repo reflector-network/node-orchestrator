@@ -20,6 +20,11 @@ const globalSwaggerConfig = {
                 in: "header",
                 name: "authorization",
                 description: "Header must be `<pubkey>.<hexSignature>.<nonce>`, signed with the node key."
+            },
+            sessionAuth: {
+                type: 'http',
+                scheme: 'bearer',
+                description: 'The token that `POST /session` answers with, sent as `Authorization: Bearer <token>`. A route that lists both schemes also takes a signed request.'
             }
         },
         schemas: {

@@ -61,21 +61,30 @@ set to that same route binding. The route binding is the route path with its par
 leading slash, then `?`, then the query string with `nonce` added and the keys sorted, for example
 `logs?node=<pubkey>&nonce=42`.
 
+A session is the other way to authenticate. `POST /session` with a signed request answers `{token, expiresAt}`, and the
+token goes in the header as `authorization: Bearer <token>`. In the table, `session` means a session or a signed
+request; `session only` means a session. A session lasts one hour from login, and use does not extend it. A key can
+hold ten sessions, and the eleventh login ends the oldest. Sessions are kept in memory, so a restart ends them all.
+A session is refused as soon as its key is not a node key. `/loki-proxy`, the relayed routes and the login take no
+session; they take what they took before.
+
 | Route | Auth | Notes |
 | --- | --- | --- |
-| `GET /config` | optional | anonymous: the current config without `clusterSecret` and node URLs; signed: current and pending envelopes in full, with hashes |
-| `POST /config` | signed | propose a configuration, vote on the pending one, or approve the applied one. A request may carry the `id` of the config it votes on, and a vote on a config that is no longer the current one or the open proposal is refused (400) |
-| `GET /config/history` | signed | full envelopes, newest first; `status` must be one of `voting`, `pending`, `applied`, `rejected`, `replaced`, `initiator` a valid public key; `page` is at least 1, `pageSize` is clamped to 1-100 (default 10) |
+| `GET /config` | optional | anonymous: the current config without `clusterSecret` and node URLs; session or signed: current and pending envelopes in full, with hashes |
+| `POST /config` | session | propose a configuration, vote on the pending one, or approve the applied one. A request may carry the `id` of the config it votes on, and a vote on a config that is no longer the current one or the open proposal is refused (400) |
+| `GET /config/history` | session | full envelopes, newest first; `status` must be one of `voting`, `pending`, `applied`, `rejected`, `replaced`, `initiator` a valid public key; `page` is at least 1, `pageSize` is clamped to 1-100 (default 10) |
+| `POST /session` | signed | log in: the body is empty, any field is refused (400); answers `{token, expiresAt}` |
+| `DELETE /session` | session only | log out: ends the session the request was sent with and answers `{ok: 1}`; a signed request is refused |
 | `GET /nodes` | none | public keys of the current nodes (`defaultNodes` before the first configuration) |
 | `GET /monitoring-key` | none | the configured `monitoringKey` |
 | `GET /statistics` | none | node statistics, node domains, per-contract timelines and the data fetch issue lines (`fetchIssues`, no gateway numbers) |
-| `GET /statistics/data-fetch` | signed | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers |
-| `GET /metrics` | signed | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
+| `GET /statistics/data-fetch` | session | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers |
+| `GET /metrics` | session | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
 | `GET /logs` | signed | log file names of the caller's node |
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
-| `GET /settings/node`, `POST /settings/node` | signed | the caller's notification addresses; the body is `{emails}` and nothing else |
+| `GET /settings/node`, `POST /settings/node` | session | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls` and an optional `challenge`, nothing else |
-| `POST /validate-gateways` | signed | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey` and is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
+| `POST /validate-gateways` | session | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey` and is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
 | `GET /subscriptions/:contractId/:id`, `GET /subscriptions/:contractId/owner/:owner` | none | cached subscriptions of a subscriptions contract in the current config |
 | `/loki-proxy/...` | token or signed | see below |
 | `/api-docs` | none | Swagger UI; mounted only when `NODE_ENV=development` (`npm run dev`) or `ENABLE_SWAGGER=true`, so any other launch leaves it out |

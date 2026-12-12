@@ -116,6 +116,10 @@ describe('swagger specification matches the code', () => {
         expect(Object.keys(spec.components.schemas.NodeDetail.properties)).not.toContain('isTraceEnabled')
     })
 
+    test('/session documents the Authorization: Bearer header', () => {
+        expect(spec.paths['/session'].post.description).toContain('Authorization: Bearer <token>')
+    })
+
     test('names the service and the real authorization header', () => {
         expect(spec.info.title).toBe('Reflector Node Orchestrator API')
         expect(spec.components.securitySchemes.ed25519Auth.description).toBe('Header must be `<pubkey>.<hexSignature>.<nonce>`, signed with the node key.')
@@ -143,9 +147,19 @@ describe('swagger specification matches the code', () => {
         expect([section.rows.items.properties.last.type, section.rows.items.properties.slowest.type]).toEqual(['integer', 'integer'])
     })
 
-    test('the data fetch table is documented as a signed route, and the open statistics document the issue lines', () => {
+    test('the routes that take a session list both schemes, the login the signature and the logout the session', () => {
+        const both = [{sessionAuth: []}, {ed25519Auth: []}]
+        const sessionRoutes = [['/config/history', 'get'], ['/config', 'post'], ['/statistics/data-fetch', 'get'], ['/metrics', 'get'],
+            ['/settings/node', 'get'], ['/settings/node', 'post'], ['/validate-gateways', 'post']]
+        for (const [path, method] of sessionRoutes)
+            expect([path, method, spec.paths[path][method].security]).toEqual([path, method, both])
+        expect(spec.paths['/session'].delete.security).toEqual([{sessionAuth: []}])
+        expect(spec.paths['/session'].post.security).toEqual([{ed25519Auth: []}])
+    })
+
+    test('the data fetch table is documented as a session or signed route, and the open statistics document the issue lines', () => {
         const route = spec.paths['/statistics/data-fetch'].get
-        expect(route.security).toEqual([{ed25519Auth: []}])
+        expect(route.security).toEqual([{sessionAuth: []}, {ed25519Auth: []}])
         expect(route.responses[200].content['application/json'].schema.$ref).toBe('#/components/schemas/DataFetch')
         expect(Object.keys(spec.components.schemas.DataFetch.properties)).toEqual(['timestamp', 'sections'])
         expect(spec.components.schemas.Statistics.properties.fetchIssues).toBeDefined()

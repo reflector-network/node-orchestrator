@@ -15,6 +15,7 @@ const statisticsRoutes = require('./routes/statistics-routes')
 const logRoutes = require('./routes/log-routes')
 const settingsRoutes = require('./routes/node-settings-routes')
 const subscriptionRoutes = require('./routes/subscription-routes')
+const sessionRoutes = require('./routes/session-routes')
 
 /**
  * Logs a failed request at the level its cause deserves: a refused credential at warn, because a stream of them
@@ -64,6 +65,7 @@ class Server {
         logRoutes(this.app)
         settingsRoutes(this.app)
         subscriptionRoutes(this.app)
+        sessionRoutes(this.app)
 
         registerLokiProxy(this.app, container.appConfig.lokiUrl)
 

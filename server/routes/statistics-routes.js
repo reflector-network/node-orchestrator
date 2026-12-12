@@ -32,6 +32,7 @@ function statisticsRoutes(app) {
      *     tags:
      *       - Statistics
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     responses:
      *       200:
@@ -41,13 +42,16 @@ function statisticsRoutes(app) {
      *             schema:
      *               $ref: '#/components/schemas/DataFetch'
      */
-    registerRoute(app, 'statistics/data-fetch', {method: 'get', authMode: AuthMode.auth}, () => statisticsManager.getDataFetch())
+    registerRoute(app, 'statistics/data-fetch', {method: 'get', authMode: AuthMode.session}, () => statisticsManager.getDataFetch())
 
     /**
      * @openapi
      * /metrics:
      *   get:
      *     summary: Get metrics
+     *     security:
+     *       - sessionAuth: []
+     *       - ed25519Auth: []
      *     tags:
      *       - Statistics
      *     parameters:
@@ -74,7 +78,7 @@ function statisticsRoutes(app) {
      *               items:
      *                 $ref: '#/components/schemas/Metrics'
      */
-    registerRoute(app, 'metrics', {method: 'get', authMode: AuthMode.auth}, async (req) => (await statisticsManager.getMetrics(req.query)).map(m => m.toPlainObject()))
+    registerRoute(app, 'metrics', {method: 'get', authMode: AuthMode.session}, async (req) => (await statisticsManager.getMetrics(req.query)).map(m => m.toPlainObject()))
 }
 
 module.exports = statisticsRoutes

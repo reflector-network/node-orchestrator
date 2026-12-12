@@ -87,11 +87,96 @@ async function authenticate(req, res, next) {
     }
 }
 
+const bearerPrefix = 'Bearer '
+
+/**
+ * Check whether the authorization header carries a session token
+ * @param {string} [authorization] - authorization header value
+ * @returns {boolean}
+ */
+function isSessionHeader(authorization) {
+    return typeof authorization === 'string' && authorization.startsWith(bearerPrefix)
+}
+
+/**
+ * Authenticate the request by the session token in its authorization header
+ * @param {object} req - request object
+ */
+function validateSession(req) {
+    const token = req.headers.authorization.substring(bearerPrefix.length)
+    const pubkey = container.sessionProvider.verify(token)
+    if (!pubkey)
+        throw unauthorized('Session is not valid')
+    //a session ends at once when its key leaves the node list, and stays ended
+    if (!container.configManager.hasNode(pubkey)) {
+        container.sessionProvider.end(token)
+        throw unauthorized('Pubkey is not registered')
+    }
+    req.pubkey = pubkey
+    req.sessionToken = token
+}
+
+/**
+ * Accepts a signed request only; a session token is refused
+ * @param {object} req - request object
+ * @param {object} res - response object
+ * @param {function} next - next middleware
+ */
+async function authenticateSigned(req, res, next) {
+    try {
+        if (isSessionHeader(req.headers.authorization))
+            throw unauthorized('This route needs a signed request')
+        await validateAuth(req)
+        next()
+    } catch (err) {
+        next(err)
+    }
+}
+
+/**
+ * Accepts a session token or a signed request
+ * @param {object} req - request object
+ * @param {object} res - response object
+ * @param {function} next - next middleware
+ */
+async function authenticateSession(req, res, next) {
+    try {
+        if (isSessionHeader(req.headers.authorization)) {
+            validateSession(req)
+        } else {
+            await validateAuth(req)
+        }
+        next()
+    } catch (err) {
+        next(err)
+    }
+}
+
+/**
+ * Accepts a session token only
+ * @param {object} req - request object
+ * @param {object} res - response object
+ * @param {function} next - next middleware
+ */
+function authenticateSessionOnly(req, res, next) {
+    try {
+        if (!isSessionHeader(req.headers.authorization))
+            throw unauthorized('This route needs a session')
+        validateSession(req)
+        next()
+    } catch (err) {
+        next(err)
+    }
+}
+
 const mightAuthenticate = async (req, res, next) => {
     try {
         const {authorization} = req.headers
-        if (authorization)
+        if (isSessionHeader(authorization)) {
+            validateSession(req)
+        } else if (authorization) {
             await validateAuth(req)
+        }
         next()
     } catch (err) {
         next(err)
@@ -120,6 +205,9 @@ const corsMiddleware = {
 
 module.exports = {
     authenticate,
+    authenticateSigned,
+    authenticateSession,
+    authenticateSessionOnly,
     corsMiddleware,
     mightAuthenticate
 }
