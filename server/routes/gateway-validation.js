@@ -12,8 +12,8 @@ const totalValidationBudget = requestTimeout * 6
 const maxValidationKeyLength = 256
 const maxVersionLength = 64
 const binanceTimeUrl = 'https://api.binance.com/api/v3/time'
-//the first gateway release that takes encrypted webhook batches (1.1.0 was the first to take signed requests). A gateway
-//keeps running the image it was created with, so an older one is reported until its operator replaces the container
+//the first gateway release that takes encrypted webhook batches and signed requests. A gateway keeps running the image
+//it was created with, so an older one is reported until its operator replaces the container
 const minGatewayVersion = '1.2.0'
 //the first node release that signs its gateway requests. A new gateway takes signed requests only, so a node below this
 //would be refused by it and lose part of its price requests
@@ -29,7 +29,7 @@ function versionNumbers(version) {
 }
 
 /**
- * Compares the first three numbers of two versions, so `1.1.0-rc.1` counts as `1.1.0`.
+ * Compares the first three numbers of two versions, so `1.2.0-rc.1` counts as `1.2.0`.
  * @param {any} version - version a gateway reported
  * @param {string} minimum - lowest acceptable version
  * @returns {boolean} true when the version is lower than the minimum, or cannot be read
@@ -148,12 +148,11 @@ function refusal(message) {
  * Probe one gateway. Only messages this module raised itself are echoed to the caller; a transport error is logged and
  * reported as a fixed string, so the endpoint cannot be used to fingerprint internal services.
  * With key 2 the probes are signed with it and never carry it, and only an answer the gateway signed counts: that is
- * all a gateway from 1.1.0 on takes (a gateway before 1.1.0 holds key 1 and takes it in a header; a new gateway is 1.2.0
- * or later). A gateway whose answer to the signed version probe does not check, a 407
- * or an answer without a valid signature, is asked again with key 1 in the x-gateway-validation header, the way an old
- * gateway reads it, and one that takes key 1 is outdated. Such an answer could be made up to obtain key 1, so a gateway
- * that is being added gets the signed probes only. Without key 2 both probes carry key 1 in the header, as they did
- * before gateways signed.
+ * all a gateway from 1.2.0 on takes (a gateway before 1.2.0 holds key 1 and takes it in a header). A gateway whose
+ * answer to the signed version probe does not check, a 407 or an answer without a valid signature, is asked again
+ * with key 1 in the x-gateway-validation header, the way an old gateway reads it, and one that takes key 1 is
+ * outdated. Such an answer could be made up to obtain key 1, so a gateway that is being added gets the signed probes
+ * only. Without key 2 both probes carry key 1 in the header, as they did before gateways signed.
  * @param {string} address - gateway base url
  * @param {{validationKey: string, signingKey: string}} [keys] - key 1, which goes in the header, and key 2, which signs
  * and is never sent
@@ -215,7 +214,7 @@ async function validateGateway(address, keys = {}, signal, adding = false) {
             throw error
         }
         info.status = 'healthy'
-        //the dashboard shows any status other than healthy as a warning with its text. A gateway from 1.1.0 on takes
+        //the dashboard shows any status other than healthy as a warning with its text. A gateway from 1.2.0 on takes
         //signed requests only, so a new image with the old key is not enough: the advice is to create it again
         if (keyInHeader && validationKey !== undefined && !isOld) {
             //it took key 1, which a gateway of the version it names refuses: that answer is not signed and proves nothing

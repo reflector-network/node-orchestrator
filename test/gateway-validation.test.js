@@ -165,7 +165,7 @@ function openOldGateway(seen) {
  * @returns {function} request handler
  */
 function silentToSigned(seen, silence) {
-    const old = oldGateway([], keys.validationKey, '1.1.0')
+    const old = oldGateway([], keys.validationKey)
     return recording(seen, (req, res) => (req.headers['x-gateway-signature'] ? silence(req, res) : old(req, res)))
 }
 
@@ -179,7 +179,7 @@ function silentToSigned(seen, silence) {
  */
 function unsignedOnGateway(seen, unsigned) {
     const signed = signing(answering('1.2.0'))
-    const old = oldGateway([], keys.validationKey, '1.1.0')
+    const old = oldGateway([], keys.validationKey)
     return recording(seen, (req, res) => {
         if (req.headers['x-gateway-validation'] !== undefined)
             return old(req, res)
@@ -434,13 +434,19 @@ describe('gateway versions', () => {
     })
 
     test('versions are compared by their first three numbers', () => {
-        expect(isVersionBelow('1.0.7', '1.1.0')).toBe(true)
+        expect(isVersionBelow('1.0.7', '1.2.0')).toBe(true)
+        expect(isVersionBelow('1.0.99', '1.2.0')).toBe(true)
+        expect(isVersionBelow('0.9.0', '1.2.0')).toBe(true)
         expect(isVersionBelow('1.9.0', '1.10.0')).toBe(true)
         expect(isVersionBelow('1.10.0', '1.9.0')).toBe(false)
-        expect(isVersionBelow('1.1.0', '1.1.0')).toBe(false)
-        expect(isVersionBelow('v1.1.0', '1.1.0')).toBe(false)
-        for (const unreadable of [undefined, null, '', '1.1', 110])
-            expect(isVersionBelow(unreadable, '1.1.0')).toBe(true)
+        expect(isVersionBelow('1.10.0', '1.2.0')).toBe(false)
+        expect(isVersionBelow('1.2.0', '1.2.0')).toBe(false)
+        expect(isVersionBelow('1.2.1', '1.2.0')).toBe(false)
+        expect(isVersionBelow('1.3.0', '1.2.0')).toBe(false)
+        expect(isVersionBelow('2.0.0', '1.2.0')).toBe(false)
+        expect(isVersionBelow('v1.2.0', '1.2.0')).toBe(false)
+        for (const unreadable of [undefined, null, '', '1.2', 120])
+            expect(isVersionBelow(unreadable, '1.2.0')).toBe(true)
     })
 })
 
@@ -448,7 +454,7 @@ describe('whether a gateway is new or old', () => {
     test.each([
         ['a signed 1.2.0 gateway is new', () => signing(answering('1.2.0')), 'healthy', 'new'],
         ['it stays new when the upstream step fails', () => signing(answering('1.2.0', false)), 'alive', 'new'],
-        ['a signed 1.1.0 gateway is old', () => signing(answering('1.1.0')), 'outdated', 'old'],
+        ['a signed gateway that reports a version below 1.2.0 is old', () => signing(answering('1.0.99')), 'outdated', 'old'],
         ['a gateway that takes key 1 is old', () => oldGateway([], keys.validationKey, '1.0.7'), 'outdated', 'old'],
         ['also when it reports 1.2.0', () => oldGateway([], keys.validationKey, '1.2.0'), 'outdated', 'old']
     ])('%s', async (name, gateway, status, kind) => {
@@ -678,7 +684,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
     })
 
     test('an answer changed after the gateway signed it is not taken', async () => {
-        const changed = (req, res) => signing((request, response) => response.end('{"version":"1.1.0"}'))(req, {
+        const changed = (req, res) => signing((request, response) => response.end('{"version":"1.2.0"}'))(req, {
             writeHead: (status, headers) => res.writeHead(status, headers),
             end: () => res.end('{"version":"9.9.9"}')
         })
