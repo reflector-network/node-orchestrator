@@ -267,8 +267,8 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
 - Gateway URLs submitted to `POST /validate-gateways` are probed under egress guards: only `http` and `https`, no
   private, loopback, link-local or other reserved addresses (checked again at connect time), no redirects, no proxy, a
   1 MiB response cap and a 5 s deadline per request, and 30 s for the whole request.
-- A gateway holds one of two keys of the node. A gateway before 1.1.0 holds `validationKey` (key 1) and reads it
-  from the `x-gateway-validation` header. A gateway from 1.1.0 on holds `signingKey` (key 2), takes only
+- A gateway holds one of two keys of the node. A gateway before 1.2.0 holds `validationKey` (key 1) and reads it
+  from the `x-gateway-validation` header. A gateway from 1.2.0 on holds `signingKey` (key 2), takes only
   requests signed with it and signs its answers; key 2 is never sent. With `signingKey` in the body, each gateway gets
   a signed probe first, and only an answer the gateway signed counts. A gateway that answers it with a `407`, or with
   an answer that does not carry a valid signature (an old gateway started without a key signs nothing), is probed
@@ -290,7 +290,7 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   gateway with key 1, so the text is `Gateway runs <version> and keeps working. To replace it, update the node to
   0.14.0 or later and reload the admin dashboard to get the new script`. When it reports 1.2.0 or later, the text,
   with or without `signingKey`, is `Gateway takes the key in a header, which a gateway from 1.2.0 on refuses. Create it
-  again with the current script of the admin dashboard`. A gateway from 1.1.0 on takes signed requests only, so a new
+  again with the current script of the admin dashboard`. A gateway from 1.2.0 on takes signed requests only, so a new
   image started with the old key does not work. A gateway that passes the signed probes and reports a version below
   1.2.0 is `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream
   request) and `healthy`.
