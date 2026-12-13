@@ -89,6 +89,17 @@ describe('what a node sends is rebuilt and bounded', () => {
     test.each([[{configured: 3, answering: 4}], [{configured: 101, answering: 0}], [{configured: '3', answering: 1}], [{configured: 3}], ['3 of 3']])('gateway numbers %j are dropped', gateways => {
         expect(normalizeDataFetch({fetches: [], gateways}).gateways).toBeNull()
     })
+
+    test.each([[true], [false]])('signedOnly %j is kept next to the gateway numbers', signedOnly => {
+        expect(normalizeDataFetch({fetches: [], gateways: {configured: 3, answering: 1, signedOnly}}).gateways)
+            .toEqual({configured: 3, answering: 1, signedOnly})
+    })
+
+    test.each([['true'], [1], [null], [undefined]])('signedOnly %j is dropped and the numbers stay', signedOnly => {
+        const gateways = normalizeDataFetch({fetches: [], gateways: {configured: 3, answering: 1, signedOnly}}).gateways
+        expect(gateways).toEqual({configured: 3, answering: 1})
+        expect('signedOnly' in gateways).toBe(false)
+    })
 })
 
 describe('the hour of records per node and key', () => {
@@ -120,6 +131,23 @@ describe('the hour of records per node and key', () => {
         expect(history.records('GA', 'exchanges', 'USD', now, 60)).toEqual([ok(0, 6000)])
         history.update({GB: null}, now)
         expect(history.keys()).toEqual([])
+    })
+
+    test('the signedOnly flag is in the gateway numbers and the table row, and not in the numbers of the mails', () => {
+        const history = new DataFetchHistory()
+        history.update({GA: answer([ok(0, 6000)], {configured: 3, answering: 1, signedOnly: true}), GB: answer([ok(0, 6000)], {configured: 3, answering: 3, signedOnly: false}), GC: answer([ok(0, 6000)], {configured: 3, answering: 3})}, now)
+        expect(history.gateways('GA')).toEqual({configured: 3, answering: 1, signedOnly: true})
+        expect(history.gateways('GB')).toEqual({configured: 3, answering: 3, signedOnly: false})
+        expect(history.gateways('GC')).toEqual({configured: 3, answering: 3})
+        expect(history.lastGateways('GA')).toEqual({configured: 3, answering: 1})
+        expect(history.lastGateways('GB')).toEqual({configured: 3, answering: 3})
+        const pubkeys = ['GA', 'GB', 'GC']
+        const rows = buildDataFetchTable(history, pubkeys, evaluateDataFetch(history, pubkeys, now), now).sections[0].rows
+        expect(rows.map(row => row.gateways)).toEqual([
+            {configured: 3, answering: 1, signedOnly: true},
+            {configured: 3, answering: 3, signedOnly: false},
+            {configured: 3, answering: 3}
+        ])
     })
 
     test('the last gateway numbers a node reported are kept apart for an hour; a node that left the config is forgotten', () => {

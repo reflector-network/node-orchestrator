@@ -132,6 +132,50 @@ describe('forwarding routes check their body shape', () => {
         })
     })
 
+    test('POST /gateways relays a signedOnly flag inside the signed payload', async () => {
+        for (const signedOnly of [true, false]) {
+            sent.length = 0
+            nonce += 1
+            const res = await post(app, '/gateways', {urls: ['https://gateway.example.com'], challenge: 'c1', signedOnly})
+
+            expect(res.status).toBe(200)
+            expect(sent).toHaveLength(1)
+            expect(sent[0].data.data).toEqual({
+                urls: ['https://gateway.example.com'],
+                challenge: 'c1',
+                signedOnly,
+                nonce,
+                path: `gateways?nonce=${nonce}`
+            })
+        }
+    })
+
+    test('POST /gateways adds no signedOnly when the body has none', async () => {
+        const res = await post(app, '/gateways', {urls: ['https://gateway.example.com']})
+
+        expect(res.status).toBe(200)
+        expect(Object.keys(sent[0].data.data)).not.toContain('signedOnly')
+    })
+
+    test('POST /gateways refuses a signedOnly that is not a boolean', async () => {
+        for (const signedOnly of ['yes', 1, 0, null, [], {}]) {
+            nonce += 1
+            const res = await post(app, '/gateways', {urls: ['https://gateway.example.com'], signedOnly})
+
+            expect(res.status).toBe(400)
+            expect(JSON.parse(res.body).error).toContain('signedOnly must be a boolean')
+        }
+        expect(sent).toEqual([])
+    })
+
+    test('a validate-gateways body with signedOnly is still not accepted as a gateway update', async () => {
+        const res = await post(app, '/gateways', {urls: ['http://gateway.example.com'], validationKey: 'k1', signingKey: 'k2', signedOnly: true})
+
+        expect(res.status).toBe(400)
+        expect(JSON.parse(res.body).error).toContain('unexpected body field')
+        expect(sent).toEqual([])
+    })
+
     test('a POST signature covers the query: the same body is refused under another query and passes under its own', async () => {
         const body = {urls: ['https://gateway.example.com'], challenge: 'c1'}
         const signedFor = 'gateways?' + new URLSearchParams(sortObjectKeys({node: 'GTARGET', nonce})).toString()

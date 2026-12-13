@@ -12,9 +12,9 @@ const totalValidationBudget = requestTimeout * 6
 const maxValidationKeyLength = 256
 const maxVersionLength = 64
 const binanceTimeUrl = 'https://api.binance.com/api/v3/time'
-//the first gateway release that checks where it connects, bounds its work and takes signed requests. A gateway keeps
-//running the image it was created with, so an older one is reported until its operator replaces the container
-const minGatewayVersion = '1.1.0'
+//the first gateway release that takes encrypted webhook batches (1.1.0 was the first to take signed requests). A gateway
+//keeps running the image it was created with, so an older one is reported until its operator replaces the container
+const minGatewayVersion = '1.2.0'
 //the first node release that signs its gateway requests. A new gateway takes signed requests only, so a node below this
 //would be refused by it and lose part of its price requests
 const minNodeVersionForNewGateways = '0.14.0'
@@ -148,7 +148,8 @@ function refusal(message) {
  * Probe one gateway. Only messages this module raised itself are echoed to the caller; a transport error is logged and
  * reported as a fixed string, so the endpoint cannot be used to fingerprint internal services.
  * With key 2 the probes are signed with it and never carry it, and only an answer the gateway signed counts: that is
- * all a new gateway (1.1.0 and later) takes. A gateway whose answer to the signed version probe does not check, a 407
+ * all a gateway from 1.1.0 on takes (a gateway before 1.1.0 holds key 1 and takes it in a header; a new gateway is 1.2.0
+ * or later). A gateway whose answer to the signed version probe does not check, a 407
  * or an answer without a valid signature, is asked again with key 1 in the x-gateway-validation header, the way an old
  * gateway reads it, and one that takes key 1 is outdated. Such an answer could be made up to obtain key 1, so a gateway
  * that is being added gets the signed probes only. Without key 2 both probes carry key 1 in the header, as they did
@@ -158,7 +159,8 @@ function refusal(message) {
  * and is never sent
  * @param {AbortSignal} [signal] - the route's budget, shared by every probe
  * @param {boolean} [adding] - the gateway is about to be added to a node's list
- * @returns {Promise<{status: string, version: string, error: string}>}
+ * @returns {Promise<{status: string, version: string, kind: string, error: string}>} kind is `new` or `old`, and is
+ * missing when the check failed before a version was read
  */
 async function validateGateway(address, keys = {}, signal, adding = false) {
     const {validationKey, signingKey} = keys
@@ -202,6 +204,10 @@ async function validateGateway(address, keys = {}, signal, adding = false) {
         }
         info.version = version.slice(0, maxVersionLength)
         info.status = 'alive'
+        //new: it signed its version answer and runs the minimum or later. A gateway that took key 1 in the header is old
+        //whatever version it reports, because a new one refuses that key
+        const isOld = isVersionBelow(info.version, minGatewayVersion)
+        info.kind = keyInHeader || isOld ? 'old' : 'new'
         const {serverTime} = await probe(address + '/gateway?url=' + encodeURIComponent(binanceTimeUrl))
         if (!serverTime) {
             const error = new Error('Gateway did not proxy the upstream time request')
@@ -211,7 +217,6 @@ async function validateGateway(address, keys = {}, signal, adding = false) {
         info.status = 'healthy'
         //the dashboard shows any status other than healthy as a warning with its text. A gateway from 1.1.0 on takes
         //signed requests only, so a new image with the old key is not enough: the advice is to create it again
-        const isOld = isVersionBelow(info.version, minGatewayVersion)
         if (keyInHeader && validationKey !== undefined && !isOld) {
             //it took key 1, which a gateway of the version it names refuses: that answer is not signed and proves nothing
             info.status = 'outdated'
