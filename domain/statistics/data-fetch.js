@@ -111,6 +111,9 @@ function normalizeDataFetch(raw) {
     if (isPlainObject(g) && Number.isSafeInteger(g.configured) && Number.isSafeInteger(g.answering) &&
         g.answering >= 0 && g.answering <= g.configured && g.configured <= limits.maxGateways) {
         gateways = {configured: g.configured, answering: g.answering}
+        //older nodes send no flag; anything but a boolean is not taken
+        if (typeof g.signedOnly === 'boolean')
+            gateways.signedOnly = g.signedOnly
     }
     return {fetches, gateways}
 }
@@ -146,9 +149,9 @@ class DataFetchHistory {
                     node.keys.delete(id)
             }
             const gateways = answer && answer.gateways
-            node.gateways = gateways ? {configured: gateways.configured, answering: gateways.answering} : null
+            node.gateways = gateways ? {...gateways} : null
             if (node.gateways)
-                node.lastGateways = {...node.gateways, at: now}
+                node.lastGateways = {configured: gateways.configured, answering: gateways.answering, at: now}
             else if (node.lastGateways && node.lastGateways.at <= earliest)
                 node.lastGateways = null
             if (answer) {

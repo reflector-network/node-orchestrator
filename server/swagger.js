@@ -183,7 +183,8 @@ const globalSwaggerConfig = {
                                                 description: 'Only in the exchanges section',
                                                 properties: {
                                                     configured: {type: 'integer'},
-                                                    answering: {type: 'integer'}
+                                                    answering: {type: 'integer'},
+                                                    signedOnly: {type: 'boolean', description: 'Whether the node sends its gateways only signed and encrypted data; absent for a node that does not report it'}
                                                 }
                                             }
                                         }

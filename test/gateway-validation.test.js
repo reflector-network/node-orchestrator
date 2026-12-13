@@ -46,12 +46,12 @@ async function withServer(handler, fn) {
 const keys = {validationKey: 'key-1', signingKey: 'key-2'}
 const refusal = '{"error":"Request validation failed. Please check your authorization key."}'
 
-const outdatedText = 'Gateway runs 1.0.7; 1.1.0 or later is needed. Create it again with the current script of the admin dashboard'
+const outdatedText = 'Gateway runs 1.0.7; 1.2.0 or later is needed. Create it again with the current script of the admin dashboard'
 //for a caller that sent no key 2: the released dashboard, whose script still makes a gateway with key 1
 const keepsWorkingText = 'Gateway runs 1.0.7 and keeps working. To replace it, update the node to 0.14.0 or later and reload the admin dashboard to get the new script'
 const bothKeysText = 'Gateway refused both keys: the key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again with the current script'
-const addingText = 'Gateway did not take a signed request: it is older than 1.1.0, the key is wrong, or its clock is more than 2 minutes off'
-const headerText = 'Gateway takes the key in a header, which a gateway from 1.1.0 on refuses. Create it again with the current script of the admin dashboard'
+const addingText = 'Gateway did not take a signed request: it is older than 1.2.0, the key is wrong, or its clock is more than 2 minutes off'
+const headerText = 'Gateway takes the key in a header, which a gateway from 1.2.0 on refuses. Create it again with the current script of the admin dashboard'
 
 //the gateway's side of request signing, written out here on its own so the orchestrator has to agree with the protocol
 //and not with a helper it shares with the test
@@ -59,7 +59,7 @@ const sha256 = bytes => crypto.createHash('sha256').update(bytes).digest('hex')
 const mac = (key, lines) => crypto.createHmac('sha256', key).update(lines.join('\n')).digest('base64')
 
 /**
- * Makes a stub handler behave like a gateway 1.1.0 or later: a request has to be signed with its key, or it is
+ * Makes a stub handler behave like a gateway 1.2.0 or later: a request has to be signed with its key, or it is
  * answered 407, and what the handler answers is signed. A key in the x-gateway-validation header counts for nothing.
  * @param {function} handler - (req, res) stub; it may use res.setHeader, res.writeHead and res.end
  * @param {string} [key] - the key the gateway holds
@@ -121,13 +121,13 @@ function recording(seen, handler) {
 }
 
 /**
- * A new gateway (1.1.0): it takes only requests signed with its key and signs its answers
+ * A new gateway (1.2.0): it takes only requests signed with its key and signs its answers
  * @param {object[]} seen - collects the headers of every request
  * @param {string} [key] - the key it holds
  * @returns {function} request handler
  */
 function newGateway(seen, key = keys.signingKey) {
-    return recording(seen, signing(answering('1.1.0'), key))
+    return recording(seen, signing(answering('1.2.0'), key))
 }
 
 /**
@@ -178,7 +178,7 @@ function silentToSigned(seen, silence) {
  * @returns {function} request handler
  */
 function unsignedOnGateway(seen, unsigned) {
-    const signed = signing(answering('1.1.0'))
+    const signed = signing(answering('1.2.0'))
     const old = oldGateway([], keys.validationKey, '1.1.0')
     return recording(seen, (req, res) => {
         if (req.headers['x-gateway-validation'] !== undefined)
@@ -387,7 +387,7 @@ describe('safeGetJson', () => {
 
     test('with a gateway signature, returns the answer the gateway signed and fails on one that does not check, with its status', async () => {
         await withServer(newGateway([]), async url => {
-            expect(await safeGetJson(url + '/', {gatewaySignature: {key: 'key-2', target: '/'}})).toEqual({ok: 1, version: '1.1.0'})
+            expect(await safeGetJson(url + '/', {gatewaySignature: {key: 'key-2', target: '/'}})).toEqual({ok: 1, version: '1.2.0'})
             await expect(safeGetJson(url + '/', {gatewaySignature: {key: 'other-key', target: '/'}}))
                 .rejects.toMatchObject({gatewayStatus: 407, safeMessage: 'Gateway answer is not signed'})
         })
@@ -409,23 +409,26 @@ describe('gateway versions', () => {
     }
 
     test('a gateway below the minimum version that passes both probes is outdated, and the answer names both versions', async () => {
-        expect(minGatewayVersion).toBe('1.1.0')
-        expect(await validateVersion('1.0.7')).toEqual({status: 'outdated', version: '1.0.7', error: outdatedText})
+        expect(minGatewayVersion).toBe('1.2.0')
+        expect(await validateVersion('1.0.7')).toEqual({status: 'outdated', version: '1.0.7', kind: 'old', error: outdatedText})
     })
 
     test('the minimum version, a later one and a pre-release of the minimum are healthy', async () => {
-        for (const version of ['1.1.0', '1.1.0-rc.1', '1.4.2', '2.0.0'])
-            expect(await validateVersion(version)).toEqual({status: 'healthy', version})
+        for (const version of ['1.2.0', '1.2.0-rc.1', '1.4.2', '2.0.0'])
+            expect(await validateVersion(version)).toEqual({status: 'healthy', version, kind: 'new'})
     })
 
     test('a version that cannot be read counts as below the minimum', async () => {
-        expect((await validateVersion('latest')).status).toBe('outdated')
+        const info = await validateVersion('latest')
+        expect(info.status).toBe('outdated')
+        expect(info.kind).toBe('old')
     })
 
     test('a gateway that fails a probe is reported for that, whatever its version', async () => {
         expect(await validateVersion('1.0.7', false)).toEqual({
             status: 'alive',
             version: '1.0.7',
+            kind: 'old',
             error: 'Gateway did not proxy the upstream request'
         })
     })
@@ -441,13 +444,32 @@ describe('gateway versions', () => {
     })
 })
 
+describe('whether a gateway is new or old', () => {
+    test.each([
+        ['a signed 1.2.0 gateway is new', () => signing(answering('1.2.0')), 'healthy', 'new'],
+        ['it stays new when the upstream step fails', () => signing(answering('1.2.0', false)), 'alive', 'new'],
+        ['a signed 1.1.0 gateway is old', () => signing(answering('1.1.0')), 'outdated', 'old'],
+        ['a gateway that takes key 1 is old', () => oldGateway([], keys.validationKey, '1.0.7'), 'outdated', 'old'],
+        ['also when it reports 1.2.0', () => oldGateway([], keys.validationKey, '1.2.0'), 'outdated', 'old']
+    ])('%s', async (name, gateway, status, kind) => {
+        const info = await withServer(gateway(), url => validateGateway(url, keys))
+        expect(info.status).toBe(status)
+        expect(info.kind).toBe(kind)
+    })
+
+    test('a gateway that does not answer has no kind', async () => {
+        const info = await validateGateway('http://127.0.0.1:9', keys)
+        expect(info).toEqual({status: 'unreachable', error: 'Gateway request failed'})
+    })
+})
+
 describe('validateGateway', () => {
     test('reports healthy when both probes answer', async () => {
         const info = await withServer(signing((req, res) => {
             res.setHeader('content-type', 'application/json')
             res.end(req.url.startsWith('/gateway') ? '{"serverTime":1700000000}' : '{"version":"1.2.3"}')
         }), url => validateGateway(url, keys))
-        expect(info).toEqual({status: 'healthy', version: '1.2.3'})
+        expect(info).toEqual({status: 'healthy', version: '1.2.3', kind: 'new'})
     })
 
     test('never echoes a transport error to the caller', async () => {
@@ -479,6 +501,7 @@ describe('validateGateway', () => {
         }), url => validateGateway(url, keys))
         expect(info.status).toBe('unreachable')
         expect(info.error).toBe('Gateway did not report a version')
+        expect(info.kind).toBeUndefined()
     })
 
     test('refuses a url that is not http(s) before any request', async () => {
@@ -511,7 +534,7 @@ describe('validateGateway', () => {
 describe('a signed probe first, key 1 only after it was refused', () => {
     test('a new gateway is healthy and never sees a key', async () => {
         const seen = []
-        expect(await withServer(newGateway(seen), url => validateGateway(url, keys))).toEqual({status: 'healthy', version: '1.1.0'})
+        expect(await withServer(newGateway(seen), url => validateGateway(url, keys))).toEqual({status: 'healthy', version: '1.2.0', kind: 'new'})
         expect(seen).toHaveLength(2)
         for (const headers of seen) {
             expect(headers['x-gateway-validation']).toBeUndefined()
@@ -526,7 +549,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
     test('an old gateway is outdated: asked signed first, then with key 1', async () => {
         const seen = []
         expect(await withServer(oldGateway(seen), url => validateGateway(url, keys)))
-            .toEqual({status: 'outdated', version: '1.0.7', error: outdatedText})
+            .toEqual({status: 'outdated', version: '1.0.7', kind: 'old', error: outdatedText})
         expect(seen).toHaveLength(3)
         expect(seen[0]['x-gateway-signature']).toBeDefined()
         expect(seen[0]['x-gateway-validation']).toBeUndefined()
@@ -541,7 +564,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
         //it answers the signed probe, but without a signature, which is no proof that it holds key 2
         const seen = []
         expect(await withServer(openOldGateway(seen), url => validateGateway(url, keys)))
-            .toEqual({status: 'outdated', version: '1.0.7', error: outdatedText})
+            .toEqual({status: 'outdated', version: '1.0.7', kind: 'old', error: outdatedText})
         expect(seen).toHaveLength(3)
         expect(seen[0]['x-gateway-signature']).toBeDefined()
         expect(seen[0]['x-gateway-validation']).toBeUndefined()
@@ -550,12 +573,13 @@ describe('a signed probe first, key 1 only after it was refused', () => {
         expect(JSON.stringify(seen)).not.toContain('key-2')
     })
 
-    test('a gateway that takes key 1 and reports 1.1.0 is outdated, with or without a signing key', async () => {
-        //a gateway from 1.1.0 on refuses the key in a header, so one that takes it is not what it says it is
+    test('a gateway that takes key 1 and reports 1.2.0 is outdated, with or without a signing key', async () => {
+        //a gateway from 1.2.0 on refuses the key in a header, so one that takes it is not what it says it is
         for (const sent of [keys, {validationKey: 'key-1'}]) {
-            expect(await withServer(oldGateway([], keys.validationKey, '1.1.0'), url => validateGateway(url, sent))).toEqual({
+            expect(await withServer(oldGateway([], keys.validationKey, '1.2.0'), url => validateGateway(url, sent))).toEqual({
                 status: 'outdated',
-                version: '1.1.0',
+                version: '1.2.0',
+                kind: 'old',
                 error: headerText
             })
         }
@@ -622,7 +646,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
             }
             expect(seen).toHaveLength(2)
             expect(JSON.stringify(seen)).not.toMatch(/key-1|key-2/)
-            expect(info).toEqual({status: 'alive', version: '1.1.0', error: 'Gateway answer is not signed'})
+            expect(info).toEqual({status: 'alive', version: '1.2.0', kind: 'new', error: 'Gateway answer is not signed'})
         }
     })
 
@@ -648,7 +672,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
     test('a new gateway may be added', async () => {
         const seen = []
         expect(await withServer(newGateway(seen), url => validateGateway(url, keys, undefined, true)))
-            .toEqual({status: 'healthy', version: '1.1.0'})
+            .toEqual({status: 'healthy', version: '1.2.0', kind: 'new'})
         expect(seen).toHaveLength(2)
         expect(JSON.stringify(seen)).not.toMatch(/key-1|key-2|x-gateway-validation/)
     })
@@ -669,7 +693,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
         const result = await withServer(oldGateway(seen), async url => (await validateGateways([url], {validationKey: 'key-1'}))[url])
         //a caller without key 2 runs the released dashboard, whose script makes a gateway with key 1 that a new image
         //refuses: so the advice is to update the node and reload the page first, never to use that script
-        expect(result).toEqual({status: 'outdated', version: '1.0.7', error: keepsWorkingText})
+        expect(result).toEqual({status: 'outdated', version: '1.0.7', kind: 'old', error: keepsWorkingText})
         expect(result.error).not.toContain('current script')
         expect(seen).toHaveLength(2)
         for (const headers of seen) {
@@ -738,7 +762,7 @@ describe('validateGateways', () => {
         }))
         try {
             const result = await validateGateways([urlOf(server)], keys)
-            expect(result).toEqual({[urlOf(server)]: {status: 'healthy', version: '1.2.3'}})
+            expect(result).toEqual({[urlOf(server)]: {status: 'healthy', version: '1.2.3', kind: 'new'}})
         } finally {
             await new Promise(resolve => server.close(resolve))
         }

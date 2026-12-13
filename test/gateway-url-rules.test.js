@@ -242,6 +242,7 @@ describe('POST /gateways and /validate-gateways refuse the gateway urls a node r
             [url]: {
                 status: 'outdated',
                 version: '1.0.7',
+                kind: 'old',
                 error: 'Gateway runs 1.0.7 and keeps working. To replace it, update the node to 0.14.0 or later and reload the admin dashboard to get the new script'
             }
         })

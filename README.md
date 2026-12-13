@@ -78,12 +78,12 @@ session; they take what they took before.
 | `GET /nodes` | none | public keys of the current nodes (`defaultNodes` before the first configuration) |
 | `GET /monitoring-key` | none | the configured `monitoringKey` |
 | `GET /statistics` | none | node statistics, node domains, per-contract timelines and the data fetch issue lines (`fetchIssues`, no gateway numbers) |
-| `GET /statistics/data-fetch` | session | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers |
+| `GET /statistics/data-fetch` | session | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers (with `signedOnly`, when the node reports it) |
 | `GET /metrics` | session | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
 | `GET /logs` | signed | log file names of the caller's node |
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
 | `GET /settings/node`, `POST /settings/node` | session | the caller's notification addresses; the body is `{emails}` and nothing else |
-| `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls` and an optional `challenge`, nothing else |
+| `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls`, an optional `challenge` and an optional boolean `signedOnly` (400 for any other type; it tells the node to send its gateways only signed requests and encrypted webhook batches), nothing else; the orchestrator relays the signed list as sent and never adds, changes or defaults `signedOnly` |
 | `POST /validate-gateways` | session | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey` and is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
 | `GET /subscriptions/:contractId/:id`, `GET /subscriptions/:contractId/owner/:owner` | none | cached subscriptions of a subscriptions contract in the current config |
 | `/loki-proxy/...` | token or signed | see below |
@@ -267,8 +267,8 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
 - Gateway URLs submitted to `POST /validate-gateways` are probed under egress guards: only `http` and `https`, no
   private, loopback, link-local or other reserved addresses (checked again at connect time), no redirects, no proxy, a
   1 MiB response cap and a 5 s deadline per request, and 30 s for the whole request.
-- A gateway holds one of two keys of the node. An old gateway (before 1.1.0) holds `validationKey` (key 1) and reads it
-  from the `x-gateway-validation` header. A new gateway (1.1.0 and later) holds `signingKey` (key 2), takes only
+- A gateway holds one of two keys of the node. A gateway before 1.1.0 holds `validationKey` (key 1) and reads it
+  from the `x-gateway-validation` header. A gateway from 1.1.0 on holds `signingKey` (key 2), takes only
   requests signed with it and signs its answers; key 2 is never sent. With `signingKey` in the body, each gateway gets
   a signed probe first, and only an answer the gateway signed counts. A gateway that answers it with a `407`, or with
   an answer that does not carry a valid signature (an old gateway started without a key signs nothing), is probed
@@ -276,7 +276,7 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again
   with the current script`. A refusal of a signed request is not signed, so it could be made up to obtain key 1. With
   `adding: true`, which needs `signingKey`, the probes are therefore signed only and key 1 is never sent: a gateway
-  that does not take them is `unreachable` with `Gateway did not take a signed request: it is older than 1.1.0, the
+  that does not take them is `unreachable` with `Gateway did not take a signed request: it is older than 1.2.0, the
   key is wrong, or its clock is more than 2 minutes off`. Without `signingKey`, which is what earlier dashboards send,
   both probes carry key 1 in the header.
 - A gateway is added only for a node of 0.14.0 or later, the first release that signs its requests. With `adding: true`
@@ -284,16 +284,21 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   when it is below 0.14.0, answers 400 `Update the node to 0.14.0 or later before adding a gateway: a new gateway takes
   signed requests only, and the node reports <version>` before any probe is sent. A node that never reported a version
   is not refused: that is the first setup of a node.
-- A gateway that passes both probes with key 1 is `outdated`. When it reports a version below 1.1.0, the text with
-  `signingKey` is `Gateway runs <version>; 1.1.0 or later is needed. Create it again with the current script of the
+- A gateway that passes both probes with key 1 is `outdated`. When it reports a version below 1.2.0, the text with
+  `signingKey` is `Gateway runs <version>; 1.2.0 or later is needed. Create it again with the current script of the
   admin dashboard`. Without `signingKey` the caller runs a dashboard released before this check, whose script makes a
   gateway with key 1, so the text is `Gateway runs <version> and keeps working. To replace it, update the node to
-  0.14.0 or later and reload the admin dashboard to get the new script`. When it reports 1.1.0 or later, the text,
-  with or without `signingKey`, is `Gateway takes the key in a header, which a gateway from 1.1.0 on refuses. Create it
+  0.14.0 or later and reload the admin dashboard to get the new script`. When it reports 1.2.0 or later, the text,
+  with or without `signingKey`, is `Gateway takes the key in a header, which a gateway from 1.2.0 on refuses. Create it
   again with the current script of the admin dashboard`. A gateway from 1.1.0 on takes signed requests only, so a new
   image started with the old key does not work. A gateway that passes the signed probes and reports a version below
-  1.1.0 is `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream
+  1.2.0 is `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream
   request) and `healthy`.
+  Once the version is read, the answer for a gateway also has `kind`: `new` when the signed version answer verified and
+  the version is 1.2.0 or later, and `old` when that version is lower or the gateway took key 1 in the header, whatever
+  version it reports. A correctly signed answer whose version cannot be read counts as old. There is no `kind` when the
+  check failed before a version was read. A new gateway is 1.2.0 or later, the first release that takes encrypted
+  webhook batches.
 - Soroban RPC and Horizon clients use a 15 s request timeout; a request that fails moves on to the next configured
   URL. Each URL list starts at the URL that answered last; that preference expires ten minutes after it was set, so the
   configured order, primary first, is tried again.
