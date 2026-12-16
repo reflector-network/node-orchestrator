@@ -1,6 +1,7 @@
 /*eslint-disable no-undef */
 const WebSocket = require('ws')
 const container = require('../domain/container')
+const ChannelBase = require('../server/ws/channel-base')
 const IncomingChannel = require('../server/ws/incoming-channel')
 const MessageTypes = require('../server/ws/handlers/message-types')
 const {makeFakeSocket} = require('./helpers/fake-socket')
@@ -33,6 +34,81 @@ describe('ChannelBase pending requests', () => {
         await expect(pending).rejects.toThrow('Invalid signature')
         expect(channel.isValidated).toBe(false)
         channel.close(1000, 'test', true)
+    })
+
+    test('an ERROR answer becomes an error of at most 512 characters with a mark', async () => {
+        const ws = makeFakeSocket()
+        const channel = new IncomingChannel(ws, PUBKEY, true)
+
+        const pending = channel.send({type: MessageTypes.HANDSHAKE_REQUEST, data: {payload: channel.authPayload}})
+        const {requestId} = JSON.parse(ws.send.mock.calls[0][0])
+        ws.__emit('message', JSON.stringify({type: MessageTypes.ERROR, responseId: requestId, error: 'y'.repeat(5000)}))
+
+        const error = await pending.catch(e => e)
+        expect(error.isPeerError).toBe(true)
+        expect(error.message).toBe('y'.repeat(512) + ' [cut]')
+        channel.close(1000, 'test', true)
+    })
+
+    test('a private key that straddles 512 characters in a node error leaves no body in the Error', async () => {
+        const {generateKeyPairSync} = require('crypto')
+        const key = generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            privateKeyEncoding: {type: 'pkcs1', format: 'pem'},
+            publicKeyEncoding: {type: 'pkcs1', format: 'pem'}
+        }).privateKey.trim()
+        const ws = makeFakeSocket()
+        const channel = new IncomingChannel(ws, PUBKEY, true)
+
+        const pending = channel.send({type: MessageTypes.HANDSHAKE_REQUEST, data: {payload: channel.authPayload}})
+        const {requestId} = JSON.parse(ws.send.mock.calls[0][0])
+        ws.__emit('message', JSON.stringify({type: MessageTypes.ERROR, responseId: requestId, error: 'z'.repeat(400) + key + 'z'.repeat(2000)}))
+
+        const error = await pending.catch(e => e)
+        for (const line of key.split('\n').slice(1, -1))
+            expect(error.message).not.toContain(line)
+        expect(error.message.endsWith(' [cut]')).toBe(true)
+        channel.close(1000, 'test', true)
+    })
+
+    test('a secret seed that straddles 512 characters leaves no 10-character run', () => {
+        const {Keypair} = require('@stellar/stellar-sdk')
+        const {cutPeerText} = require('../server/errors')
+        const seed = Keypair.random().secret()
+        const result = cutPeerText('a'.repeat(512 - 21) + ' ' + seed + ' ' + 'b'.repeat(600))
+        for (let i = 0; i + 10 <= seed.length; i++)
+            expect(result).not.toContain(seed.substring(i, i + 10))
+        expect(cutPeerText(result)).toBe(result)
+    })
+
+    test('a seed that straddles 1,024 after a long URL path leaves no 10-character run', () => {
+        const {Keypair} = require('@stellar/stellar-sdk')
+        const {cutPeerText} = require('../server/errors')
+        const seed = Keypair.random().secret()
+        const head = 'https://h/' + 'p'.repeat(600) + ' '
+        const result = cutPeerText(head + 'a'.repeat(1024 - head.length - 21) + ' ' + seed + ' ' + 'b'.repeat(200))
+        for (let i = 0; i + 10 <= seed.length; i++)
+            expect(result).not.toContain(seed.substring(i, i + 10))
+    })
+
+    test('a cut text of 513 to 517 characters passes through cutPeerText unchanged', () => {
+        const {cutPeerText} = require('../server/errors')
+        for (const length of [513, 515, 517]) {
+            const text = 'q'.repeat(length - 6) + ' [cut]'
+            expect(text.length).toBe(length)
+            expect(cutPeerText(text)).toBe(text)
+        }
+    })
+
+    test('cutPeerText stringifies, cuts and is idempotent', () => {
+        const {cutPeerText, maxPeerErrorLength} = require('../server/errors')
+        expect(maxPeerErrorLength).toBe(512)
+        expect(cutPeerText(42)).toBe('42')
+        expect(cutPeerText(undefined)).toBe('undefined')
+        expect(cutPeerText('x'.repeat(512))).toBe('x'.repeat(512))
+        const cut = cutPeerText('x'.repeat(513))
+        expect(cut).toBe('x'.repeat(512) + ' [cut]')
+        expect(cutPeerText(cut)).toBe(cut)
     })
 
     test('resolves the pending request when the response handler succeeds', async () => {
@@ -159,5 +235,96 @@ describe('ChannelBase pending requests', () => {
             expect(Object.keys(channel.__requests)).toHaveLength(1)
             channel.close(1000, 'test', true)
         })
+    })
+})
+
+describe('ChannelBase send limit', () => {
+    let channels
+
+    beforeEach(() => {
+        jest.useFakeTimers()
+        channels = []
+        container.handlersManager = {handle: jest.fn(() => undefined)}
+        container.connectionManager = {remove: jest.fn()}
+    })
+
+    afterEach(() => {
+        for (const channel of channels)
+            channel.close(1000, 'test', true)
+        jest.clearAllTimers()
+        jest.useRealTimers()
+    })
+
+    /**
+     * @param {number} bufferedAmount - bytes the socket holds unsent
+     * @returns {{ws: object, channel: IncomingChannel}}
+     */
+    function open(bufferedAmount) {
+        const ws = makeFakeSocket()
+        ws.bufferedAmount = bufferedAmount
+        const channel = new IncomingChannel(ws, PUBKEY, true)
+        channels.push(channel)
+        return {ws, channel}
+    }
+
+    test('the limit is 1 MiB unsent, and a socket above it for a minute is closed', () => {
+        expect(ChannelBase.maxUnsentBytes).toBe(1024 * 1024)
+        expect(ChannelBase.overLimitCloseAfter).toBe(60000)
+    })
+
+    test('a socket at the limit still gets its message', () => {
+        const {ws, channel} = open(ChannelBase.maxUnsentBytes)
+
+        const pending = channel.send({type: MessageTypes.CONFIG, data: {}})
+        pending.catch(() => {})
+
+        expect(ws.send).toHaveBeenCalledTimes(1)
+        expect(channel.__overLimitSince).toBeNull()
+    })
+
+    test('a request to a socket over the limit is not sent and fails at once, leaving nothing pending', async () => {
+        const {ws, channel} = open(ChannelBase.maxUnsentBytes + 1)
+        const timersBefore = jest.getTimerCount()
+
+        const error = await channel.send({type: MessageTypes.CONFIG, data: {}}).catch(e => e)
+
+        expect(error.overLimit).toBe(true)
+        expect(error.message).toBe(`Too much unsent data (${ChannelBase.maxUnsentBytes + 1} bytes): message ${MessageTypes.CONFIG} not sent. GABCDEF 2`)
+        expect(ws.send).not.toHaveBeenCalled()
+        expect(channel.__requests).toEqual({})
+        expect(jest.getTimerCount()).toBe(timersBefore)
+        expect(ws.close).not.toHaveBeenCalled()
+    })
+
+    test('a reply to a socket over the limit is not sent', async () => {
+        container.handlersManager.handle = jest.fn(() => ({type: MessageTypes.OK, data: 'answer'}))
+        const {ws, channel} = open(ChannelBase.maxUnsentBytes + 1)
+
+        await channel.__onMessage(JSON.stringify({type: MessageTypes.STATISTICS_REQUEST, requestId: 'first'}))
+        expect(container.handlersManager.handle).toHaveBeenCalledTimes(1)
+        expect(ws.send).not.toHaveBeenCalled()
+
+        ws.bufferedAmount = 0
+        await channel.__onMessage(JSON.stringify({type: MessageTypes.STATISTICS_REQUEST, requestId: 'second'}))
+        expect(ws.send).toHaveBeenCalledTimes(1)
+        expect(JSON.parse(ws.send.mock.calls[0][0]).responseId).toBe('second')
+    })
+
+    test('the time a socket went over the limit is kept until a send finds it under the limit again', async () => {
+        const {ws, channel} = open(ChannelBase.maxUnsentBytes + 1)
+        const wentOver = Date.now()
+
+        await channel.send({type: MessageTypes.CONFIG, data: {}}).catch(() => {})
+        expect(channel.__overLimitSince).toBe(wentOver)
+
+        jest.advanceTimersByTime(1000)
+        await channel.send({type: MessageTypes.CONFIG, data: {}}).catch(() => {})
+        expect(channel.__overLimitSince).toBe(wentOver) //the first time is kept
+
+        ws.bufferedAmount = 1000
+        const pending = channel.send({type: MessageTypes.CONFIG, data: {}})
+        pending.catch(() => {})
+        expect(channel.__overLimitSince).toBeNull()
+        expect(ws.send).toHaveBeenCalledTimes(1)
     })
 })

@@ -7,10 +7,9 @@ function makeConnection({
     type = ChannelTypes.INCOMING,
     isNode = true,
     isValidated = true,
-    remoteAddress = '10.0.0.1',
-    isAnonymous = false
+    remoteAddress = '10.0.0.1'
 }) {
-    return {id, pubkey, type, isNode, isValidated, remoteAddress, isAnonymous, close: jest.fn()}
+    return {id, pubkey, type, isNode, isValidated, remoteAddress, close: jest.fn()}
 }
 
 describe('ConnectionManager', () => {
@@ -62,7 +61,6 @@ describe('ConnectionManager', () => {
             manager.add(connection)
         }
         expect(manager.getNodeConnections().map(c => c.pubkey)).toEqual(['G0', 'G1', 'G2', 'G3', 'G4', 'G5', 'G6'])
-        expect(manager.countByAddress('10.0.0.1')).toBe(0) //the per-address count is for anonymous clients only
     })
 
     test('a third validated connection for a pubkey is refused before its handshake', () => {
@@ -143,44 +141,5 @@ describe('ConnectionManager', () => {
         expect(manager.countPendingByPubkey('GA')).toBe(2)
         manager.remove('c1')
         expect(manager.countPendingByPubkey('GA')).toBe(1)
-    })
-
-    test('per-address cap counts pending and registered anonymous connections', () => {
-        const anon = (id, remoteAddress = '10.0.0.1') =>
-            makeConnection({id, type: ChannelTypes.ANON, isNode: false, isAnonymous: true, remoteAddress})
-        for (let i = 0; i < 4; i++)
-            manager.track(anon(`a${i}`))
-        const registered = anon('a4')
-        manager.track(registered)
-        manager.add(registered)
-        //node connections from the same address do not use up the anonymous allowance
-        manager.track(makeConnection({id: 'n1', pubkey: 'GA'}))
-
-        expect(manager.countByAddress('10.0.0.1')).toBe(5)
-        expect(() => manager.track(anon('a5'))).toThrow('Too many connections from address')
-        expect(() => manager.track(anon('other', '10.0.0.2'))).not.toThrow()
-    })
-
-    test('closing a pending anonymous connection frees its address slot', () => {
-        manager.track(makeConnection({id: 'a1', type: ChannelTypes.ANON, isNode: false, isAnonymous: true}))
-        expect(manager.countByAddress('10.0.0.1')).toBe(1)
-        manager.remove('a1')
-        expect(manager.countByAddress('10.0.0.1')).toBe(0)
-    })
-
-    test('anonymous connections are capped globally', () => {
-        for (let i = 0; i < 100; i++) {
-            const connection = makeConnection({
-                id: `a${i}`,
-                type: ChannelTypes.ANON,
-                isNode: false,
-                isAnonymous: true,
-                remoteAddress: `10.0.${Math.floor(i / 4)}.${i % 4}`
-            })
-            manager.track(connection)
-            manager.add(connection)
-        }
-        const extra = makeConnection({id: 'a100', type: ChannelTypes.ANON, isNode: false, isAnonymous: true, remoteAddress: '10.9.0.1'})
-        expect(() => manager.track(extra)).toThrow('Too many anonymous connections')
     })
 })

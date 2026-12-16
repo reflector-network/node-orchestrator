@@ -10,7 +10,7 @@ const {HttpError, badRequest, fromRelayError} = require('./errors')
 const {logAuthFailure} = require('./auth-failure-log')
 const configRoutes = require('./routes/config-routes')
 const registerLokiProxy = require('./loki-proxy').registerLokiProxy
-const {handleConnection, isNodeUpgrade, nodeWsServerOptions, wsServerOptions} = require('./ws/connection-handler')
+const {handleConnection, hasNodeKey, isNodeUpgrade, nodeWsServerOptions, wsServerOptions} = require('./ws/connection-handler')
 const statisticsRoutes = require('./routes/statistics-routes')
 const logRoutes = require('./routes/log-routes')
 const settingsRoutes = require('./routes/node-settings-routes')
@@ -69,8 +69,8 @@ class Server {
 
         registerLokiProxy(this.app, container.appConfig.lokiUrl)
 
-        //two servers because ws fixes the frame cap per server: nodes answer with whole log files, anonymous clients
-        //only listen, so they keep the small cap
+        //two servers because ws fixes the frame cap per server: nodes answer with whole log files, a claim for an
+        //unknown key is refused right after the upgrade, so it keeps the small cap
         const wss = new WebSocketServer(wsServerOptions)
         const nodeWss = new WebSocketServer(nodeWsServerOptions)
         for (const wsServer of [wss, nodeWss])
@@ -122,6 +122,12 @@ class Server {
 
         //Integrate WebSocket server with HTTP server
         this.server.on('upgrade', (request, socket, head) => {
+            //only node keys connect: an upgrade without one is refused before any socket or channel is made
+            if (!hasNodeKey(request)) {
+                socket.on('error', () => {})
+                socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n', () => socket.destroy())
+                return
+            }
             const target = isNodeUpgrade(request) ? nodeWss : wss
             target.handleUpgrade(request, socket, head, (ws) => {
                 target.emit('connection', ws, request)

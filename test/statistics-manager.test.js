@@ -2,7 +2,10 @@
 jest.useFakeTimers()
 jest.mock('../domain/container', () => ({
     appConfig: {monitoringKey: 'GMONITOR'},
-    configManager: {allNodePubkeys: () => ['GA', 'GB'], getCurrentConfigs: () => ({currentConfig: {hash: 'CCH', config: {config: {contracts: {}}}}, pendingConfig: null})},
+    configManager: {
+        allNodePubkeys: () => ['GA', 'GB'],
+        getCurrentConfigs: () => ({currentConfig: {hash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', config: {config: {contracts: {C1: {type: 'oracle'}}}}}, pendingConfig: null})
+    },
     connectionManager: {getNodeConnection: () => null},
     emailProvider: {sendToPubkey: jest.fn(), sendToAll: jest.fn()},
     notificationsManager: {report: jest.fn(), clear: jest.fn(), flush: jest.fn().mockResolvedValue(undefined)},
@@ -84,6 +87,9 @@ const ChannelBase = require('../server/ws/channel-base')
 const {wsServerOptions} = require('../server/ws/connection-handler')
 const {makeFakeSocket} = require('./helpers/fake-socket')
 
+const unitContext = {nodeKeys: new Set(['GA', 'GB']), contracts: new Map([['C1', 'oracle'], ['S1', 'subscriptions'], ['D1', 'dao']])}
+const normalize = statistics => normalizeNodeStatistics(statistics, unitContext)
+
 describe('normalizeNodeStatistics', () => {
     const valid = {
         currentTime: 1700000000000,
@@ -95,56 +101,179 @@ describe('normalizeNodeStatistics', () => {
     }
 
     test('stamps the oracle id on each entry', () => {
-        const result = normalizeNodeStatistics(structuredClone(valid))
+        const result = normalize(structuredClone(valid))
         expect(result.oracleStatistics.C1.oracleId).toBe('C1')
     })
 
     test('rejects a response that is not an object', () => {
         for (const response of [null, undefined, 'statistics', 42, []])
-            expect(normalizeNodeStatistics(response)).toBeNull()
+            expect(normalize(response)).toBeNull()
     })
 
-    test('rejects a response without a numeric currentTime', () => {
-        expect(normalizeNodeStatistics({...valid, currentTime: 'now'})).toBeNull()
+    test('rejects a response without a non-negative integer currentTime', () => {
+        for (const currentTime of ['now', -1, 1.5, Infinity, NaN, undefined])
+            expect(normalize({...valid, currentTime})).toBeNull()
     })
 
-    test('rejects a response whose oracleStatistics is not an object of objects', () => {
-        expect(normalizeNodeStatistics({...valid, oracleStatistics: 'none'})).toBeNull()
-        expect(normalizeNodeStatistics({...valid, oracleStatistics: {C1: 5}})).toBeNull()
+    test('drops an oracleStatistics that is not an object of objects, and keeps the rest of the record', () => {
+        //a field the node did not send as an object is null, so the dashboard falls back to the other one
+        expect(normalize({...valid, oracleStatistics: 'none'}).oracleStatistics).toBeNull()
+        expect(normalize({...valid, oracleStatistics: null}).oracleStatistics).toBeNull()
+        expect(normalize({...valid, oracleStatistics: [1]}).oracleStatistics).toBeNull()
+        expect(normalize({...valid, oracleStatistics: {C1: 5}}).oracleStatistics).toEqual({})
+    })
+
+    test('a node without contractStatistics gives null there and keeps its oracleStatistics', () => {
+        const result = normalize({currentTime: 1700000000000, oracleStatistics: {C1: {lastOracleTimestamp: 1700000000000}}})
+        expect(result.contractStatistics).toBeNull()
+        expect(result.oracleStatistics.C1.oracleId).toBe('C1')
+        expect(normalize({currentTime: 1700000000000, contractStatistics: 'x'}).contractStatistics).toBeNull()
+        expect(normalize({currentTime: 1700000000000, contractStatistics: {}}).contractStatistics).toEqual({})
     })
 
     test('tolerates a missing oracleStatistics', () => {
-        const result = normalizeNodeStatistics({currentTime: 1700000000000})
-        expect(result.oracleStatistics).toEqual({})
+        const result = normalize({currentTime: 1700000000000})
+        expect(result.oracleStatistics).toBeNull()
         expect(result.connectionIssues).toEqual([])
         expect(result.processedHashes).toEqual({})
     })
 
     test('bounds connection issues and drops non-string entries', () => {
-        const result = normalizeNodeStatistics({...valid, connectionIssues: [...new Array(80).fill('x'), 5]})
+        const result = normalize({...valid, connectionIssues: [...new Array(80).fill('x'), 5]})
         expect(result.connectionIssues).toHaveLength(50)
         expect(result.connectionIssues.every(issue => typeof issue === 'string')).toBe(true)
     })
 
     test('drops processed hashes that are not 64-character hex', () => {
-        const result = normalizeNodeStatistics({...valid, processedHashes: {C1: ['nope', 'b'.repeat(64)], C2: 'x'}})
+        const result = normalize({...valid, processedHashes: {C1: ['nope', 'b'.repeat(64)], C2: 'x'}})
         expect(result.processedHashes).toEqual({C1: ['b'.repeat(64)]})
+    })
+})
+
+describe('normalizeNodeStatistics keeps named fields only', () => {
+    const now = 1700000000000
+    const honest = {
+        startTime: now - 1000,
+        uptime: 1000,
+        currentTime: now,
+        lastProcessedTimestamp: now - 60000,
+        totalProcessed: 12,
+        submittedTransactions: 3,
+        connectedNodes: ['GA', 'GB'],
+        contractStatistics: {
+            C1: {contractId: 'C1', type: 'oracle', lastProcessedTimestamp: now - 60000, totalProcessed: 5, submittedTransactions: 1, isInitialized: true, lastOracleTimestamp: now - 60000},
+            S1: {contractId: 'S1', type: 'subscriptions', lastProcessedTimestamp: 1, totalProcessed: 2, submittedTransactions: 0, isInitialized: true, lastSubscriptionId: 7, syncDataHash: 'ab'.repeat(32), triggerTimestamp: now},
+            D1: {contractId: 'D1', type: 'dao', lastProcessedTimestamp: 1, totalProcessed: 2, submittedTransactions: 0, isInitialized: false, lastBallotId: 4, lastUnlock: now}
+        },
+        processedHashes: {C1: ['a'.repeat(64)]},
+        currentConfigHash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+        pendingConfigHash: 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+        connectionIssues: ['peer down'],
+        version: '0.14.0'
+    }
+
+    test('an honest answer is kept as it is, with its type and isInitialized', () => {
+        const result = normalize({...honest, oracleStatistics: honest.contractStatistics})
+        expect(result).toMatchObject(honest)
+        expect(result.contractStatistics.C1.type).toBe('oracle')
+        expect(result.contractStatistics.C1.isInitialized).toBe(true)
+        expect(result.contractStatistics.D1.isInitialized).toBe(false)
+        expect(result.oracleStatistics.S1).toMatchObject({...honest.contractStatistics.S1, oracleId: 'S1'})
+        expect(result.currentConfigHash).toBe('cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc')
+        expect(result.pendingConfigHash).toBe('dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')
+        expect(result.timeshift).toBe(0)
+    })
+
+    test('the type comes from the config, not from the node', () => {
+        const answer = {...honest, contractStatistics: {C1: {...honest.contractStatistics.C1, type: 'dao'}}}
+        expect(normalize(answer).contractStatistics.C1.type).toBe('oracle')
+    })
+
+    test('an answer with a 4 MiB extra field, no connectedNodes, connectedNodes as a number or with unknown keys, contractStatistics {"x": null}, a contract outside the config and a 1 KB version gives a record of named fields within their bounds', () => {
+        const big = 'x'.repeat(4 * 1024 * 1024)
+        const answers = [
+            {...honest, extra: big},
+            {...honest, connectedNodes: undefined},
+            {...honest, connectedNodes: 5},
+            {...honest, connectedNodes: ['GA', 'GZ', 'GA', 7, 'x'.repeat(1000)]},
+            {...honest, contractStatistics: {x: null}, oracleStatistics: {x: null}},
+            {...honest, contractStatistics: {...honest.contractStatistics, OUT: honest.contractStatistics.C1}},
+            {...honest, version: 'v'.repeat(1024)},
+            {...honest, contractStatistics: {S1: {...honest.contractStatistics.S1, syncDataHash: 'h'.repeat(1000), lastSubscriptionId: -1, extra: big, totalProcessed: 1.5}}}
+        ]
+        const allowed = new Set(['startTime', 'uptime', 'currentTime', 'lastProcessedTimestamp', 'totalProcessed', 'submittedTransactions',
+            'connectedNodes', 'contractStatistics', 'oracleStatistics', 'processedHashes', 'currentConfigHash', 'pendingConfigHash',
+            'connectionIssues', 'version', 'timeshift', 'dataFetch'])
+        for (const answer of answers) {
+            const result = normalize(answer)
+            for (const key of Object.keys(result))
+                expect(allowed.has(key)).toBe(true)
+            expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(10 * 1024)
+            const connected = result.connectedNodes || []
+            expect(connected.every(key => unitContext.nodeKeys.has(key))).toBe(true)
+            expect(new Set(connected).size).toBe(connected.length)
+            expect(Object.keys(result.contractStatistics || {}).every(id => unitContext.contracts.has(id))).toBe(true)
+            expect(typeof result.version === 'string' ? result.version.length : 0).toBeLessThanOrEqual(64)
+        }
+        expect(normalize({...honest, connectedNodes: undefined}).connectedNodes).toBeNull()
+        expect(normalize({...honest, connectedNodes: 5}).connectedNodes).toBeNull()
+        expect(normalize({...honest, connectedNodes: ['GA', 'GZ', 'GA', 7]}).connectedNodes).toEqual(['GA'])
+        expect(normalize({...honest, contractStatistics: {x: null}}).contractStatistics).toEqual({})
+        expect(normalize({...honest, version: 'v'.repeat(1024)}).version).toBeNull()
+        const sub = normalize(answers[7]).contractStatistics.S1
+        expect(sub.syncDataHash).toBeNull()
+        expect(sub.lastSubscriptionId).toBeNull()
+        expect(sub.totalProcessed).toBeNull()
+        expect(sub.extra).toBeUndefined()
+    })
+
+    test('a 4 MiB field is not in the record, so not in its JSON', () => {
+        const result = normalize({...honest, extra: 'x'.repeat(4 * 1024 * 1024)})
+        expect(result.extra).toBeUndefined()
+        expect(JSON.stringify(result)).not.toContain('xxxxxxxx')
+    })
+
+    test('config hashes are kept only as 64-character lowercase hex, and processed hashes only for contracts of the config', () => {
+        const big = 'x'.repeat(4 * 1024 * 1024)
+        const hash = 'a'.repeat(64)
+        for (const bad of [big, 'CCH', 'A'.repeat(64), 'a'.repeat(63), 5, null]) {
+            const result = normalize({...honest, currentConfigHash: bad, pendingConfigHash: bad})
+            expect(result.currentConfigHash).toBeNull()
+            expect(result.pendingConfigHash).toBeNull()
+        }
+        const kept = normalize({...honest, currentConfigHash: hash, pendingConfigHash: hash})
+        expect([kept.currentConfigHash, kept.pendingConfigHash]).toEqual([hash, hash])
+        const result = normalize({...honest, processedHashes: {C1: [hash], MADEUP: [hash], [big]: [hash]}})
+        expect(result.processedHashes).toEqual({C1: [hash]})
+        expect(normalize(honest).processedHashes).toEqual(honest.processedHashes)
+    })
+
+    test('a 4 MiB gatewaysMetrics gives a record without it', () => {
+        const result = normalize({...honest, gatewaysMetrics: {info: 'x'.repeat(4 * 1024 * 1024)}})
+        expect(Object.hasOwn(result, 'gatewaysMetrics')).toBe(false)
+        expect(JSON.stringify(result)).not.toContain('xxxxxxxx')
+    })
+
+    test('counters that are not non-negative safe integers become null', () => {
+        const result = normalize({...honest, startTime: -1, uptime: 1.5, totalProcessed: '5', submittedTransactions: Number.MAX_SAFE_INTEGER + 1, lastProcessedTimestamp: null})
+        expect([result.startTime, result.uptime, result.totalProcessed, result.submittedTransactions, result.lastProcessedTimestamp]).toEqual([null, null, null, null, null])
+    })
+
+    test('a __proto__ contract key is not stored', () => {
+        const result = normalize(JSON.parse('{"currentTime":1,"contractStatistics":{"__proto__":{"totalProcessed":1}}}'))
+        expect(Object.keys(result.contractStatistics)).toEqual([])
     })
 })
 
 describe('normalizeNodeStatistics contract beyond the round', () => {
     const base = {currentTime: 1700000000000}
 
-    test('returns null rather than throwing for a null oracleStatistics', () => {
-        expect(normalizeNodeStatistics({...base, oracleStatistics: null})).toBeNull()
-    })
-
     test('omits a contract none of whose hashes are valid', () => {
-        expect(normalizeNodeStatistics({...base, processedHashes: {C1: ['nope']}}).processedHashes).toEqual({})
+        expect(normalize({...base, processedHashes: {C1: ['nope']}}).processedHashes).toEqual({})
     })
 
     test('replaces non-string config hashes and version with null', () => {
-        const result = normalizeNodeStatistics({...base, currentConfigHash: 5, pendingConfigHash: {}, version: ['0.13.0']})
+        const result = normalize({...base, currentConfigHash: 5, pendingConfigHash: {}, version: ['0.13.0']})
         expect(result.currentConfigHash).toBeNull()
         expect(result.pendingConfigHash).toBeNull()
         expect(result.version).toBeNull()
@@ -206,7 +335,7 @@ describe('one misbehaving node cannot delay, corrupt or empty the round', () => 
         oracleStatistics: {C1: {lastOracleTimestamp: now}},
         connectionIssues: [],
         processedHashes: {C1: [honestHash]},
-        currentConfigHash: 'CCH',
+        currentConfigHash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
         version: '0.13.0'
     }
 
@@ -311,12 +440,12 @@ describe('one misbehaving node cannot delay, corrupt or empty the round', () => 
         expect(container.notificationsManager.report).toHaveBeenCalledWith(expect.objectContaining({dedupKey: 'node:GA:TIME_SHIFT'}))
     })
 
-    test('a node\'s gateway metrics are moved out of its statistics and kept for the metrics store', async () => {
+    test('a node\'s gateway metrics are not kept in its statistics nor for the metrics store', async () => {
         const gatewaysMetrics = {gateway1: {latency: 12}}
         useChannels({GA: peerChannel('GA', answers(JSON.stringify({...honestStatistics, gatewaysMetrics}))), GB: honestNode()})
         await statisticsManager.__requestStatistics()
         expectRoundCompletedWithHonestNodeIntact()
-        expect(statisticsManager.__gatewaysMetrics.GA).toEqual(gatewaysMetrics)
+        expect(statisticsManager.__gatewaysMetrics.GA).toBeUndefined()
         expect(statisticsManager.__statistics.nodeStatistics.GA.gatewaysMetrics).toBeUndefined()
     })
 
@@ -341,12 +470,12 @@ describe('one misbehaving node cannot delay, corrupt or empty the round', () => 
         ['an array', '[]', 'dropped'],
         ['a non-numeric currentTime', '{"currentTime":"now","oracleStatistics":{}}', 'dropped'],
         ['a currentTime that parses to Infinity', '{"currentTime":1e400,"oracleStatistics":{}}', 'dropped'],
-        ['a string oracleStatistics', `{"currentTime":${now},"oracleStatistics":"none"}`, 'dropped'],
-        ['a numeric oracleStatistics', `{"currentTime":${now},"oracleStatistics":5}`, 'dropped'],
-        ['an array oracleStatistics', `{"currentTime":${now},"oracleStatistics":[{"lastOracleTimestamp":${now}}]}`, 'dropped'],
-        ['a numeric oracle entry', `{"currentTime":${now},"oracleStatistics":{"C1":5}}`, 'dropped'],
-        ['a null oracle entry', `{"currentTime":${now},"oracleStatistics":{"C1":null}}`, 'dropped'],
-        ['an array oracle entry', `{"currentTime":${now},"oracleStatistics":{"C1":[]}}`, 'dropped'],
+        ['a string oracleStatistics', `{"currentTime":${now},"oracleStatistics":"none"}`, 'kept'],
+        ['a numeric oracleStatistics', `{"currentTime":${now},"oracleStatistics":5}`, 'kept'],
+        ['an array oracleStatistics', `{"currentTime":${now},"oracleStatistics":[{"lastOracleTimestamp":${now}}]}`, 'kept'],
+        ['a numeric oracle entry', `{"currentTime":${now},"oracleStatistics":{"C1":5}}`, 'kept'],
+        ['a null oracle entry', `{"currentTime":${now},"oracleStatistics":{"C1":null}}`, 'kept'],
+        ['an array oracle entry', `{"currentTime":${now},"oracleStatistics":{"C1":[]}}`, 'kept'],
         ['no oracleStatistics', `{"currentTime":${now}}`, 'kept'],
         ['a string connectionIssues', `{"currentTime":${now},"oracleStatistics":{},"connectionIssues":"down"}`, 'kept'],
         ['a non-string connection issue', `{"currentTime":${now},"oracleStatistics":{},"connectionIssues":[5]}`, 'kept'],
@@ -361,7 +490,10 @@ describe('one misbehaving node cannot delay, corrupt or empty the round', () => 
         if (outcome === 'dropped') {
             expect(contributed).toBeNull()
         } else {
-            expect(contributed.oracleStatistics).toEqual({})
+            //an object that holds no usable entry gives {}; a field that is no object gives null
+            const sent = JSON.parse(data).oracleStatistics
+            const isObject = !!sent && typeof sent === 'object' && !Array.isArray(sent)
+            expect(contributed.oracleStatistics).toEqual(isObject ? {} : null)
             expect(contributed.connectionIssues).toEqual([])
             expect(contributed.processedHashes).toEqual({})
         }
@@ -412,10 +544,10 @@ describe('one node cannot hide or invent a price alert', () => {
     async function alertsAfterRound(reports, contracts = {C1: {type: 'oracle', timeframe}}) {
         const pubkeys = Object.keys(reports)
         configManager.allNodePubkeys = () => pubkeys
-        configManager.getCurrentConfigs = () => ({currentConfig: {hash: 'CCH', config: {config: {contracts}}}, pendingConfig: null})
+        configManager.getCurrentConfigs = () => ({currentConfig: {hash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', config: {config: {contracts}}}, pendingConfig: null})
         container.connectionManager.getNodeConnection = pubkey => {
             const entries = Object.keys(contracts).map(id => `"${id}":{"lastOracleTimestamp":${reports[pubkey]}}`)
-            return {isReady: true, send: () => Promise.resolve(JSON.parse(`{"currentTime":${now},"currentConfigHash":"CCH","oracleStatistics":{${entries.join(',')}}}`))}
+            return {isReady: true, send: () => Promise.resolve(JSON.parse(`{"currentTime":${now},"currentConfigHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","oracleStatistics":{${entries.join(',')}}}`))}
         }
         await statisticsManager.__requestStatistics()
         return container.notificationsManager.report.mock.calls
@@ -491,6 +623,13 @@ describe('one node cannot hide or invent a price alert', () => {
         expect(await alertsAfterRound({GA: stale, GB: stale, GC: stale}, {C1: {oracleId: 'C1', timeframe}})).toEqual(['C1'])
     })
 
+    test('a legacy price oracle, which has no type, is served with the oracle type', async () => {
+        await alertsAfterRound({GA: stale, GB: stale, GC: stale}, {C1: {oracleId: 'C1', timeframe}, B1: {type: 'oracle_beam', timeframe}})
+        const {contractsInfo} = statisticsManager.__statistics
+        expect(contractsInfo.C1.type).toBe('oracle')
+        expect(contractsInfo.B1.type).toBe('oracle_beam')
+    })
+
     test('contracts that are not price oracles never raise it', async () => {
         const contracts = {
             B1: {type: 'oracle_beam', timeframe},
@@ -520,7 +659,7 @@ describe('a price alert flapping across the majority line mails once per throttl
         const reports = {GA: fresh, GB: gbSeesFresh ? fresh : stale}
         container.connectionManager.getNodeConnection = pubkey => ({
             isReady: true,
-            send: () => Promise.resolve({currentTime: at, currentConfigHash: 'CCH', oracleStatistics: {C1: {lastOracleTimestamp: reports[pubkey]}}})
+            send: () => Promise.resolve({currentTime: at, currentConfigHash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', oracleStatistics: {C1: {lastOracleTimestamp: reports[pubkey]}}})
         })
         await statisticsManager.__requestStatistics()
     }
@@ -533,7 +672,7 @@ describe('a price alert flapping across the majority line mails once per throttl
 
     beforeAll(() => {
         configManager.allNodePubkeys = () => ['GA', 'GB']
-        configManager.getCurrentConfigs = () => ({currentConfig: {hash: 'CCH', config: {config: {contracts: {C1: {type: 'oracle', timeframe}}}}}, pendingConfig: null})
+        configManager.getCurrentConfigs = () => ({currentConfig: {hash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', config: {config: {contracts: {C1: {type: 'oracle', timeframe}}}}}, pendingConfig: null})
         configManager.hasNode = pubkey => pubkey === 'GA' || pubkey === 'GB'
     })
 
@@ -655,22 +794,18 @@ describe('gateway metrics from one node cannot make the round\'s metrics documen
         expect(isStorableGatewaysMetrics(sized(512 * 1024 + 1))).toBe(false)
     })
 
-    test('a round keeps only the metrics sent in that round, minus any that cannot be stored', async () => {
+    test('a round keeps no metrics a node sends, honest or not', async () => {
         jest.clearAllTimers()
         jest.setSystemTime(now)
         container.connectionManager.getNodeConnection = pubkey => ({GA: answering({gw: 1}), GB: answering(honestMetrics)})[pubkey]
         await statisticsManager.__requestStatistics()
-        expect(statisticsManager.__gatewaysMetrics).toEqual({GA: {gw: 1}, GB: honestMetrics})
+        expect(Object.values(statisticsManager.__gatewaysMetrics).every(value => value === undefined)).toBe(true)
 
         const poisoned = {isReady: true, send: () => Promise.resolve(JSON.parse(`{"currentTime":${now},"gatewaysMetrics":{"gw\\u0000":1}}`))}
         container.connectionManager.getNodeConnection = pubkey => ({GA: poisoned, GB: answering(honestMetrics)})[pubkey]
         await statisticsManager.__requestStatistics()
         expect(statisticsManager.__gatewaysMetrics.GA).toBeUndefined()
-        expect(statisticsManager.__gatewaysMetrics.GB).toEqual(honestMetrics)
-
-        container.connectionManager.getNodeConnection = pubkey => ({GB: answering(honestMetrics)})[pubkey]
-        await statisticsManager.__requestStatistics()
-        expect(Object.keys(statisticsManager.__gatewaysMetrics)).toEqual(['GB'])
+        expect(statisticsManager.__gatewaysMetrics.GB).toBeUndefined()
     })
 })
 
@@ -687,7 +822,7 @@ describe('a node\'s "__proto__" keys stay plain data', () => {
     })
 
     test('the normalizer keeps them as own entries and leaves the prototypes alone', () => {
-        const {oracleStatistics, processedHashes} = normalizeNodeStatistics(JSON.parse(frame))
+        const {oracleStatistics, processedHashes} = normalizeNodeStatistics(JSON.parse(frame), {nodeKeys: new Set(), contracts: new Map([['__proto__', 'oracle'], ['C1', 'oracle']])})
         expect(Object.getPrototypeOf(oracleStatistics)).toBe(Object.prototype)
         expect(Object.getPrototypeOf(processedHashes)).toBe(Object.prototype)
         expect(Object.keys(oracleStatistics)).toEqual(['__proto__', 'C1'])
@@ -707,7 +842,7 @@ describe('a node\'s "__proto__" keys stay plain data', () => {
         container.connectionManager.getNodeConnection = pubkey => (pubkey === 'GA' ? {isReady: true, send: () => Promise.resolve(JSON.parse(frame))} : null)
         await statisticsManager.__requestStatistics()
         const calls = container.txStatisticsManager.recordSigners.mock.calls
-        expect(calls.map(([contractId]) => contractId)).toEqual(['__proto__', 'C1'])
+        expect(calls.map(([contractId]) => contractId)).toEqual(['C1'])
         expect(calls.every(([, pubkey, hashes]) => pubkey === 'GA' && Array.isArray(hashes) && hashes[0] === hash)).toBe(true)
     })
 })
@@ -799,7 +934,7 @@ describe('data fetch records in the statistics round', () => {
         configManager.allNodePubkeys = () => Object.keys(answers)
         connectionManager.getNodeConnection = pubkey => ({
             isReady: true,
-            send: () => Promise.resolve(JSON.parse(JSON.stringify({currentTime: Date.now(), currentConfigHash: 'CCH', dataFetch: answers[pubkey], ...fields[pubkey]})))
+            send: () => Promise.resolve(JSON.parse(JSON.stringify({currentTime: Date.now(), currentConfigHash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', dataFetch: answers[pubkey], ...fields[pubkey]})))
         })
         container.notificationsManager.report.mockClear()
         await statisticsManager.__requestStatistics()
@@ -820,10 +955,10 @@ describe('data fetch records in the statistics round', () => {
     })
 
     test('a node\'s answer is validated where its other fields are', () => {
-        expect(normalizeNodeStatistics({currentTime: now, dataFetch: 'x'}).dataFetch).toBeNull()
-        expect(normalizeNodeStatistics({currentTime: now}).dataFetch).toBeNull()
+        expect(normalize({currentTime: now, dataFetch: 'x'}).dataFetch).toBeNull()
+        expect(normalize({currentTime: now}).dataFetch).toBeNull()
         const answer = {fetches: fetches(6000), gateways: {configured: 3, answering: 4}}
-        expect(normalizeNodeStatistics({currentTime: now, dataFetch: answer}).dataFetch)
+        expect(normalize({currentTime: now, dataFetch: answer}).dataFetch)
             .toEqual({fetches: fetches(6000), gateways: null})
     })
 
@@ -998,7 +1133,7 @@ describe('a failing fetch is mailed whichever form of the rule shows it', () => 
                 for (let m = Math.max(0, at - 4); m <= at; m++)
                     records.push({timestamp: start - 30_000 + m * minute, ...outcome(pubkey, m)})
                 const dataFetch = {fetches: [{source: 'exchanges', baseAsset: 'USD', records}], gateways: null}
-                return Promise.resolve(JSON.parse(JSON.stringify({currentTime: now, currentConfigHash: 'CCH', dataFetch})))
+                return Promise.resolve(JSON.parse(JSON.stringify({currentTime: now, currentConfigHash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', dataFetch})))
             }
         })
         await statisticsManager.__requestStatistics()

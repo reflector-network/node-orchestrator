@@ -2,6 +2,7 @@
 const {ConfigEnvelope} = require('@reflector/reflector-shared')
 const {
     FAR_FUTURE,
+    clusterSecret,
     CONTRACT_ID,
     getNodeKeypairs,
     buildConfig,
@@ -44,7 +45,7 @@ describe('getConfigMessage', () => {
         expect(message.data.pendingConfig.signatures.map(s => s.pubkey)).toEqual([a.publicKey(), c.publicKey()])
         expect(message.data.pendingConfig.signatures.some(s => s.rejected)).toBe(false)
         expect(message.data.currentConfig.signatures).toHaveLength(2)
-        expect(message.data.currentConfig.config.clusterSecret).toBe('seed-cluster-secret') //nodes need the secret
+        expect(message.data.currentConfig.config.clusterSecret).toBe(clusterSecret) //nodes need the secret
     })
 })
 
@@ -338,16 +339,16 @@ describe('envelope submission binding', () => {
         expect(model.__all().filter(d => d.status === 'voting')).toHaveLength(1)
     })
 
-    test('anonymous broadcasts carry no signatures', async () => {
+    test('a proposal is announced to nodes only: no public notice goes out', async () => {
         const {configManager, notificationProvider, nodeKps, proposed} = await votingCluster()
         const [a] = nodeKps
 
         await submit(configManager, getSignedEnvelope(proposed, a))
 
-        const broadcast = notificationProvider.notify.mock.calls.map(call => call[0]).find(m => m.type === 'config-created')
-        expect(broadcast).toBeDefined()
-        expect(broadcast.data.signatures).toBeUndefined()
-        expect(broadcast.data.config.clusterSecret).toBeUndefined()
+        const types = notificationProvider.notify.mock.calls.map(call => call[0].type)
+        expect(types).not.toContain('config-created')
+        expect(types).not.toContain('config-updated')
+        expect(types).not.toContain('update')
     })
 })
 
@@ -663,7 +664,7 @@ describe('history filter validation', () => {
         expect(rows).toHaveLength(1)
         expect(rows[0].status).toBe('applied')
         //the route needs a registered node key and node keys already hold the secret
-        expect(rows[0].config.clusterSecret).toBe('seed-cluster-secret')
+        expect(rows[0].config.clusterSecret).toBe(clusterSecret)
     })
 
     test('hands Mongo a bounded page: at most 100 rows, skipping whole pages', async () => {
@@ -692,7 +693,7 @@ describe('history filter validation', () => {
         expect(JSON.stringify(rows)).toBe(JSON.stringify(model.__all()))
         const node = Object.values(rows[0].config.nodes)[0]
         expect(node.url).toBe('ws://127.0.0.1:3000')
-        expect(rows[0].config.clusterSecret).toBe('seed-cluster-secret')
+        expect(rows[0].config.clusterSecret).toBe(clusterSecret)
     })
 })
 

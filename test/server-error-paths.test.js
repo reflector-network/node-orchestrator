@@ -35,7 +35,9 @@ jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn
 const container = require('../domain/container')
 const logger = require('../logger')
 const Server = require('../server')
-const {resetAuthFailureLog} = require('../server/auth-failure-log')
+const {resetAuthFailureLog, logAuthFailure} = require('../server/auth-failure-log')
+const {unauthorized} = require('../server/errors')
+const {getWindowKeys, getWindowCount} = require('../server/auth-failure-log')
 
 const keypair = Keypair.random()
 let nonce = Date.now()
@@ -154,7 +156,9 @@ describe('http error paths', () => {
             'Connection closed before the peer answered: Max payload size exceeded. GABC 2', 502,
             'Bad gateway. Node connection closed before it answered'],
         ['the node connection is no longer open', {notConnected: true}, 'Connection is not open. GABC 2', 503,
-            'Service unavailable. Node is not connected']
+            'Service unavailable. Node is not connected'],
+        ['the node is not reading its connection', {overLimit: true}, 'Too much unsent data. GABC 2', 503,
+            'Service unavailable. Node is not reading its connection']
     ])('a relay in which %s answers its own status and logs a warning without a stack', async (_, flags, message, status, answer) => {
         mockConnection.node = failingNode(flags, message)
         const res = await request(port, 'GET', '/logs/combined.log', {authorization: authHeader('logs/combined.log')})
@@ -171,7 +175,7 @@ describe('http error paths', () => {
         const res = await request(port, 'GET', '/gateways', {authorization: authHeader('gateways')})
 
         expect(res.status).toBe(502)
-        expect(JSON.parse(res.body).error).toBe('Bad gateway. Node refused the request: ' + 'x'.repeat(512))
+        expect(JSON.parse(res.body).error).toBe('Bad gateway. Node refused the request: ' + 'x'.repeat(512) + ' [cut]')
     })
 
     test('a request without credentials answers 401 and is logged at warn with its route', async () => {
@@ -263,7 +267,9 @@ describe('http error paths', () => {
 
             now.mockReturnValue(1758700000000 + 60 * 1000)
             await request(port, 'GET', '/logs', forged(keypair.publicKey()))
-            expect(logger.warn).toHaveBeenCalledTimes(4)
+            //the route window of the request that claimed no key held back one refusal; its count is written when it is swept
+            expect(logger.warn).toHaveBeenCalledTimes(5)
+            expect(logger.warn).toHaveBeenCalledWith('Refused GET /logs: 1 more in the last minute')
             expect(logger.warn).toHaveBeenLastCalledWith(`Refused GET /logs -> 401: Unauthorized. Invalid signature (pubkey ${keypair.publicKey()}); 3 more for this key in the last minute`)
         } finally {
             now.mockRestore()
@@ -278,6 +284,96 @@ describe('http error paths', () => {
 
         expect(logger.warn).toHaveBeenCalledTimes(1)
         expect(logger.warn).toHaveBeenCalledWith(`Refused GET /logs -> 401: Unauthorized. Pubkey is not registered (pubkey ${keys[0]})`)
+    })
+
+    describe('refusal log keys', () => {
+        const fakeReq = (method, originalUrl, extra = {}) => ({method, originalUrl, headers: {}, baseUrl: '', path: originalUrl, ...extra})
+        const refusal = () => unauthorized('Authorization header is required')
+        const randomPath = () => '/' + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10)
+
+        test('two refused requests to different paths under /loki-proxy/ within a minute: one warn line naming /loki-proxy, one map entry; the next line a minute later counts the held-back refusal', () => {
+            const now = jest.spyOn(Date, 'now').mockReturnValue(1758700000000)
+            try {
+                logAuthFailure(fakeReq('GET', '/loki-proxy/a1'), refusal())
+                logAuthFailure(fakeReq('GET', '/loki-proxy/a2?x=1'), refusal())
+                expect(logger.warn).toHaveBeenCalledTimes(1)
+                expect(logger.warn).toHaveBeenCalledWith('Refused GET /loki-proxy -> 401: Unauthorized. Authorization header is required')
+                expect(getWindowCount()).toBe(1)
+                now.mockReturnValue(1758700000000 + 60 * 1000)
+                logAuthFailure(fakeReq('GET', '/loki-proxy/a3'), refusal())
+                expect(logger.warn).toHaveBeenLastCalledWith('Refused GET /loki-proxy -> 401: Unauthorized. Authorization header is required; 1 more for this route in the last minute')
+            } finally {
+                now.mockRestore()
+            }
+        })
+
+        test('a refused request matching no mount uses unmatched', () => {
+            logAuthFailure(fakeReq('GET', '/nowhere/at/all'), refusal())
+            logAuthFailure(fakeReq('GET', '/loki-proxyx/a'), refusal())
+            expect(logger.warn).toHaveBeenCalledTimes(1)
+            expect(logger.warn).toHaveBeenCalledWith('Refused GET unmatched -> 401: Unauthorized. Authorization header is required')
+        })
+
+        test('no line and no key holds the path text', () => {
+            const paths = Array.from({length: 20}, randomPath)
+            for (const path of paths) {
+                logAuthFailure(fakeReq('GET', path), refusal())
+                logAuthFailure(fakeReq('GET', '/loki-proxy' + path), refusal())
+            }
+            const lines = logger.warn.mock.calls.map(([line]) => line).join('\n')
+            for (const path of paths)
+                expect(lines).not.toContain(path)
+            expect(getWindowKeys().join('\n')).not.toMatch(/[a-z0-9]{16}/)
+        })
+
+        test('a window older than a minute is removed when the next refusal arrives', () => {
+            const now = jest.spyOn(Date, 'now').mockReturnValue(1758700000000)
+            try {
+                logAuthFailure(fakeReq('GET', '/a'), refusal())
+                logAuthFailure(fakeReq('POST', '/b'), refusal())
+                expect(getWindowCount()).toBe(2)
+                now.mockReturnValue(1758700000000 + 60 * 1000)
+                logAuthFailure(fakeReq('PUT', '/c'), refusal())
+                expect(getWindowKeys()).toEqual(['PUT unmatched'])
+            } finally {
+                now.mockRestore()
+            }
+        })
+
+        test('the count held back by a window that is swept by another key\'s refusal is written, with the fixed key only', () => {
+            const now = jest.spyOn(Date, 'now').mockReturnValue(1758700000000)
+            try {
+                const secretPath = '/loki-proxy/secret-path-text'
+                for (let i = 0; i < 501; i++)
+                    logAuthFailure(fakeReq('GET', secretPath), refusal())
+                expect(logger.warn).toHaveBeenCalledTimes(1)
+                now.mockReturnValue(1758700000000 + 61 * 1000)
+                logAuthFailure(fakeReq('GET', '/nowhere/at/all'), refusal())
+                logAuthFailure(fakeReq('GET', secretPath), refusal())
+                const lines = logger.warn.mock.calls.map(([line]) => line)
+                expect(lines).toContain('Refused GET /loki-proxy: 500 more in the last minute')
+                expect(lines.join('\n')).not.toContain('secret-path-text')
+                //the window of the key that refused again reports its count in its own line, once
+                expect(lines.filter(line => line.includes('500'))).toHaveLength(1)
+            } finally {
+                now.mockRestore()
+            }
+        })
+
+        test('a refused push to the push route and a refused request to a registered route keep their route pattern', async () => {
+            logAuthFailure(fakeReq('POST', '/loki-proxy/loki/api/v1/push', {route: {path: '/loki/api/v1/push'}}), refusal())
+            expect(logger.warn).toHaveBeenLastCalledWith('Refused POST /loki/api/v1/push -> 401: Unauthorized. Authorization header is required')
+            const res = await request(port, 'GET', '/logs/combined.log', {authorization: 'nothing'})
+            expect(res.status).toBe(401)
+            expect(logger.warn).toHaveBeenLastCalledWith('Refused GET /logs/:logname -> 401: Unauthorized. Invalid authorization header')
+        })
+
+        test('refused requests to many paths share one label', () => {
+            for (let i = 0; i < 20; i++)
+                logAuthFailure(fakeReq('GET', '/loki-proxy' + randomPath() + randomPath()), refusal())
+            expect(logger.warn).toHaveBeenCalledTimes(1)
+            expect(getWindowCount()).toBe(1)
+        })
     })
 
     test('an unexpected failure answers a generic 500 and is logged once at error level', async () => {

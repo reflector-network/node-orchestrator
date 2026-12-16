@@ -26,7 +26,7 @@ Node >= 22.12. The service reads `./home/app.config.json`, relative to the worki
 | `monitoringKey` | public key that receives monitoring email and, while it is also a node key, may read logs from any node. Nodes verify the signature on every log request |
 | `lokiUrl` | Loki base URL; the `/loki-proxy` mount is skipped when it is unset |
 | `lokiPushAuth` | `required` (default) or `optional`, a rollout escape hatch that accepts log pushes without a valid token |
-| `trustedProxies` | exact IP addresses of the reverse proxies in front of the service, default empty; see [WebSocket](#websocket). Boot refuses an entry that is not a single IPv4 or IPv6 address, so ranges and host names are rejected |
+| `trustedProxies` | exact IP addresses of the reverse proxies in front of the service, default empty; sets the client address in the logs, see [WebSocket](#websocket). Boot refuses an entry that is not a single IPv4 or IPv6 address, so ranges and host names are rejected |
 
 `npm start` runs the service with `NODE_ENV=production`; `npm run dev` runs it under nodemon with
 `NODE_ENV=development`, which logs at trace level and also to stdout. `npm test` runs the jest suite, which can also be
@@ -84,7 +84,7 @@ session; they take what they took before.
 | `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
 | `GET /settings/node`, `POST /settings/node` | session | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls`, an optional `challenge` and an optional boolean `signedOnly` (400 for any other type; it tells the node to send its gateways only signed requests and encrypted webhook batches), nothing else; the orchestrator relays the signed list as sent and never adds, changes or defaults `signedOnly` |
-| `POST /validate-gateways` | session | body `{urls, validationKey}`, an optional `signingKey` and an optional `adding: true` for gateways that are about to be added, which needs `signingKey` and is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
+| `POST /validate-gateways` | session | body `{urls, validationKey, signingKey}` (a body without `signingKey` is refused with 400 `signingKey is required. Load the current admin dashboard to check gateways.` before any gateway is asked) and an optional `adding: true` for gateways that are about to be added, which is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
 | `GET /subscriptions/:contractId/:id`, `GET /subscriptions/:contractId/owner/:owner` | none | cached subscriptions of a subscriptions contract in the current config |
 | `/loki-proxy/...` | token or signed | see below |
 | `/api-docs` | none | Swagger UI; mounted only when `NODE_ENV=development` (`npm run dev`) or `ENABLE_SWAGGER=true`, so any other launch leaves it out |
@@ -98,38 +98,37 @@ ones included, and accepts `?prettyPrint` to indent the JSON response of that re
 
 ## WebSocket
 
-The WebSocket server shares the HTTP port. A client that sends a `pubkey` header must name a key in the current node
-list and answer a signed challenge within 10 s. Nodes also send `app: node`; a newer node connection for the same key
-replaces the older one. Connections without a `pubkey` header are anonymous and receive configuration broadcasts only,
-stripped of `clusterSecret`, node URLs and signatures. Frames from anonymous clients are capped at 1 MiB. An upgrade
-that names a registered node key gets 4 MiB, because a node answers a log file request in one frame of up to 3 MiB.
-A request
-waiting on a connection that closes fails at once rather than at its deadline.
+The WebSocket server shares the HTTP port, and only node keys connect to it. An upgrade without a `pubkey` header is
+answered `401 Unauthorized` before any connection is made, so no anonymous client can connect and none receives
+configuration broadcasts. The public view of the configuration is `GET /config`. A client that sends a `pubkey` header
+must name a key in the current node list and answer a signed challenge within 10 s; a claim for another key is closed
+with code 1008 right after the upgrade. Nodes also send `app: node`; a newer node connection for the same key replaces
+the older one. An upgrade that names a registered node key gets a frame cap of 4 MiB, because a node answers a log file
+request in one frame of up to 3 MiB; a claim for an unknown key is held to 1 MiB. A request waiting on a connection
+that closes fails at once rather than at its deadline. A reverse proxy in front of the orchestrator must pass WebSocket
+ping and pong frames through unchanged, because only a pong that carries the payload of the last ping keeps a node
+connected.
 
-Connections are capped as follows:
+Node connections are capped per public key, whatever address they come from. The key must already be in the node
+list, so the caps bound node connections without looking at addresses. Validated and pending connections are counted
+separately:
+- at most 2 validated connections per key, which lets a reconnecting node register while its old connection
+  closes. A further one is refused, before its challenge when both slots are taken, or when it would register if
+  two handshakes for the key completed at once;
+- at most 2 pending handshakes per key. A new handshake past that closes the oldest pending one for the key (close
+  code 1008, `Handshake superseded`) instead of being refused. A pending handshake never takes a validated slot, and
+  the pending handshakes the server tracks stay bounded at 2 × node count. An evicted socket leaves that count at
+  once and gets its close frame; like every socket the server refuses before it registers, it is destroyed 1 s
+  later if it has not closed, instead of after the WebSocket close timeout of 30 s.
 
-- **Node connections** (a `pubkey` header) are capped per public key, whatever address they come from. The key must
-  already be in the node list, so the caps bound node connections without looking at addresses. Validated and pending
-  connections are counted separately:
-  - at most 2 validated connections per key, which lets a reconnecting node register while its old connection
-    closes. A further one is refused, before its challenge when both slots are taken, or when it would register if
-    two handshakes for the key completed at once;
-  - at most 2 pending handshakes per key. A new handshake past that closes the oldest pending one for the key (close
-    code 1008, `Handshake superseded`) instead of being refused. A pending handshake never takes a validated slot, and
-    the pending handshakes the server tracks stay bounded at 2 × node count. An evicted socket leaves that count at
-    once and gets its close frame; like every socket the server refuses before it registers, it is destroyed 1 s
-    later if it has not closed, instead of after the WebSocket close timeout of 30 s.
+The real node's next connection evicts a parked handshake and answers its challenge within a round trip.
 
-  The real node's next connection evicts a parked handshake and answers its challenge within a round trip.
-- **Anonymous connections**: at most 5 per client address and at most 100 in total.
-
-The client address is the TCP peer address. When the service runs behind a TLS-terminating reverse proxy, list the
-proxy's address in `trustedProxies`. A connection whose TCP peer is on that list is counted under the right-most
-`x-forwarded-for` entry that is not itself a trusted proxy, which is the entry the proxy appended. This is only safe
-when the proxy appends the address it saw, as nginx does with `$proxy_add_x_forwarded_for`; a proxy that passes the
-client's header through unchanged lets any client choose the address it is counted under. When
-`trustedProxies` is empty, `x-forwarded-for` is ignored and every client behind a proxy shares the proxy's address, so
-anonymous clients share 5 slots. Node connections are unaffected either way. IPv4-mapped IPv6 addresses
+The client address appears in the logs only. It is the TCP peer address. When the service runs behind a
+TLS-terminating reverse proxy, list the proxy's address in `trustedProxies`. A connection whose TCP peer is on that
+list is logged under the right-most `x-forwarded-for` entry that is not itself a trusted proxy, which is the entry the
+proxy appended. This is only safe when the proxy appends the address it saw, as nginx does with
+`$proxy_add_x_forwarded_for`; a proxy that passes the client's header through unchanged lets any client choose the
+address it is logged under. When `trustedProxies` is empty, `x-forwarded-for` is ignored. IPv4-mapped IPv6 addresses
 (`::ffff:1.2.3.4`) are treated as the plain IPv4 address, both on the socket and in `trustedProxies`.
 
 ## Trust model
@@ -153,15 +152,17 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   and signer, and the target: a request without a `node` parameter must be signed by the node's own key, and one with
   it must name that node. A log file name must equal the one inside the signed route.
 - `STATISTICS_REQUEST` is not signed: it has no operator behind it. The response feeds the unauthenticated
-  `GET /statistics`, apart from the gateway metrics, which are stored and served by the signed `GET /metrics`. The
+  `GET /statistics`. The record carries no gateway metrics, and no node's gateway metrics are stored: nodes from 0.12
+  send none, and those that a node before 0.12 still sends are dropped. The
   data fetch records and the gateway numbers a node reports are kept in memory and are not part of
   `GET /statistics`, which carries only the issue lines made from them; the table built from them is served only by
   the signed `GET /statistics/data-fetch`. The node trusts whatever answers on its configured `orchestratorUrl`; with
   an `https` or `wss` URL, TLS is what authenticates the orchestrator.
-- **Anonymous connection caps key on the client address.** That is the TCP peer address, or, only when
-  that peer is listed in `trustedProxies`, the address the proxy forwards. A proxy listed there is trusted to report
-  client addresses honestly. Node connections are capped per public key instead, so a cluster of any size connects
-  through a single proxy.
+- **Only node keys connect to the WebSocket.** An upgrade without a `pubkey` header gets 401 before any connection is
+  made. Node connections are capped per public key, never per address, so a cluster of any size connects through a
+  single proxy. The address in the logs is the TCP peer address, or, only when that peer is listed in
+  `trustedProxies`, the address the proxy forwards; a proxy listed there is trusted to report client addresses
+  honestly.
 
 ## Background work
 
@@ -175,7 +176,7 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   any round that would not end 61 s before it. An update that allows early submission executes before its timestamp
   once every node has signed it, but never before its signed `minDate`, the same check nodes make. The first configuration is applied as
   soon as it reaches a majority. For an update that needs a transaction, the orchestrator derives the hash the cluster
-  submits and polls Soroban RPC for it. An update still pending after its timestamp is a cluster issue, and so is one
+  submits and polls Soroban RPC for it. It also looks up the hash built from the sequence before the one it read, and it applies the update when a majority of the current node set reports the new config's hash in statistics received after the switch time. An update still pending after its timestamp is a cluster issue, and so is one
   still pending while it can execute before its timestamp. The issue is mailed with the timestamp and the expiration
   date once it has stood for 30 minutes, and at most every 6 hours while it stands.
 - **A proposal is built before it is accepted.** A new proposal that calls a contract is built once, from the system
@@ -195,8 +196,10 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   A vote may name the config it is on with the `id` that `GET /config` returned: a vote that names a config which is no
   longer the current one or the open proposal is refused and opens no proposal, and one whose config and timestamp
   differ from those of the config it names is refused as well.
-- **Statistics.** Nodes are polled 10 s after start, then 60 s after each round ends. Gateway metrics are stored per
-  round and deleted after 7 days. The data fetch records a node reports (one per minute and fetch key: `ok`, `failed`
+- **Statistics.** Nodes are polled 10 s after start, then 60 s after each round ends. No node's gateway metrics are
+  stored: nodes from 0.12 send none, and those that a node before 0.12 sends are dropped. A round in which a node
+  answers still stores a metrics document, without metrics; it is deleted after 7 days. The data fetch records a node
+  reports (one per minute and fetch key: `ok`, `failed`
   or `skipped`, with a duration) are validated field by field and kept in memory for 60 minutes, by minute; a restart
   starts the hour empty. Four rules read the last 10 minutes of them. The node times a fetch from the moment it
   starts it, 15 s after the minute, or from the moment the minute began to wait behind an earlier fetch. A fetch
@@ -256,8 +259,10 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
 - Requests refused with 401 or 403 are logged at warn with the method, the route, the reason and the public key the
   `authorization` header claims, when that is a well-formed key; the signature, the nonce and the query are left out.
   One line per minute is written for each claimed node key, or for each route when the claimed key is not a node, and
-  the next line says how many were held back. Relays that fail on the node side (502, 503, 504) are logged at warn,
-  other 4xx at debug.
+  the next line says how many were held back. A request that matched no route pattern is logged and keyed under a
+  fixed label, `/loki-proxy` when its URL is under that mount and `unmatched` otherwise. Every refusal removes the
+  windows a minute old or older, so the log keeps only the keys of the last minute. Relays that fail on the node side
+  (502, 503, 504) are logged at warn, other 4xx at debug.
 - Log messages and logged errors are redacted before they reach the log files: Stellar secret seeds, RSA private key
   blocks, `Bearer`/`Basic` credentials, key and token query parameters, every URL cut to its scheme, host and port (no
   path, query or user info: providers put API keys in the path too), and the middle of IPv4 and IPv6 addresses;
@@ -269,27 +274,24 @@ anonymous clients share 5 slots. Node connections are unaffected either way. IPv
   1 MiB response cap and a 5 s deadline per request, and 30 s for the whole request.
 - A gateway holds one of two keys of the node. A gateway before 1.2.0 holds `validationKey` (key 1) and reads it
   from the `x-gateway-validation` header. A gateway from 1.2.0 on holds `signingKey` (key 2), takes only
-  requests signed with it and signs its answers; key 2 is never sent. With `signingKey` in the body, each gateway gets
-  a signed probe first, and only an answer the gateway signed counts. A gateway that answers it with a `407`, or with
+  requests signed with it and signs its answers; key 2 is never sent. Every check needs `signingKey`: a body without it is refused with 400 `signingKey is required. Load the current
+  admin dashboard to check gateways.` before any gateway is asked. Each
+  gateway gets a signed probe first, and only an answer the gateway signed counts. A gateway that answers it with a `407`, or with
   an answer that does not carry a valid signature (an old gateway started without a key signs nothing), is probed
   again with key 1 in the header. One that refuses key 1 as well is `unreachable` with `Gateway refused both keys: the
   key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again
   with the current script`. A refusal of a signed request is not signed, so it could be made up to obtain key 1. With
-  `adding: true`, which needs `signingKey`, the probes are therefore signed only and key 1 is never sent: a gateway
+  `adding: true` the probes are therefore signed only and key 1 is never sent: a gateway
   that does not take them is `unreachable` with `Gateway did not take a signed request: it is older than 1.2.0, the
-  key is wrong, or its clock is more than 2 minutes off`. Without `signingKey`, which is what earlier dashboards send,
-  both probes carry key 1 in the header.
+  key is wrong, or its clock is more than 2 minutes off`.
 - A gateway is added only for a node of 0.14.0 or later, the first release that signs its requests. With `adding: true`
   the route reads the last version the caller's node reported (kept in memory, also across rounds the node misses) and,
   when it is below 0.14.0, answers 400 `Update the node to 0.14.0 or later before adding a gateway: a new gateway takes
   signed requests only, and the node reports <version>` before any probe is sent. A node that never reported a version
   is not refused: that is the first setup of a node.
-- A gateway that passes both probes with key 1 is `outdated`. When it reports a version below 1.2.0, the text with
-  `signingKey` is `Gateway runs <version>; 1.2.0 or later is needed. Create it again with the current script of the
-  admin dashboard`. Without `signingKey` the caller runs a dashboard released before this check, whose script makes a
-  gateway with key 1, so the text is `Gateway runs <version> and keeps working. To replace it, update the node to
-  0.14.0 or later and reload the admin dashboard to get the new script`. When it reports 1.2.0 or later, the text,
-  with or without `signingKey`, is `Gateway takes the key in a header, which a gateway from 1.2.0 on refuses. Create it
+- A gateway that passes both probes with key 1 is `outdated`. When it reports a version below 1.2.0, the text is
+  `Gateway runs <version>; 1.2.0 or later is needed. Create it again with the current script of the
+  admin dashboard`. When it reports 1.2.0 or later, the text is `Gateway takes the key in a header, which a gateway from 1.2.0 on refuses. Create it
   again with the current script of the admin dashboard`. A gateway from 1.2.0 on takes signed requests only, so a new
   image started with the old key does not work. A gateway that passes the signed probes and reports a version below
   1.2.0 is `outdated` with the first text. The other statuses are `alive` (it answered, but did not proxy the upstream

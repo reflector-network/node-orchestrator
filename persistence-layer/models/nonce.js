@@ -4,7 +4,7 @@ const mongoose = require('mongoose')
 const nonceSchema = new mongoose.Schema({
     pubkey: {type: String, required: true, index: true, unique: true},
     nonce: {type: Number, required: true},
-    //envelope signatures travel to every node and to anonymous subscribers, so they get their own replay counter
+    //envelope signatures are handed to every node, so they get their own replay counter
     signatureNonce: {type: Number, required: false, default: 0}
 })
 

@@ -60,11 +60,15 @@ function handshakeFrame(ws, MessageTypes) {
  * @param {object} MessageTypes - message type constants
  * @param {Keypair} kp - node keypair
  * @param {string} remoteAddress - socket peer address
+ * @param {string} [forwardedFor] - x-forwarded-for header
  * @returns {Promise<object>} the fake socket
  */
-async function connectNode(handleConnection, MessageTypes, kp, remoteAddress) {
+async function connectNode(handleConnection, MessageTypes, kp, remoteAddress, forwardedFor) {
     const ws = makeFakeSocket()
-    const pending = handleConnection(ws, makeRequest({pubkey: kp.publicKey(), app: 'node'}, remoteAddress))
+    const headers = {pubkey: kp.publicKey(), app: 'node'}
+    if (forwardedFor !== undefined)
+        headers['x-forwarded-for'] = forwardedFor
+    const pending = handleConnection(ws, makeRequest(headers, remoteAddress))
     if (!ws.send.mock.calls.length) { //refused before the challenge
         await pending
         return ws
@@ -73,19 +77,6 @@ async function connectNode(handleConnection, MessageTypes, kp, remoteAddress) {
     const signature = Buffer.from(kp.sign(Buffer.from(frame.data.payload))).toString('hex')
     ws.__emit('message', JSON.stringify({type: MessageTypes.HANDSHAKE_RESPONSE, responseId: frame.requestId, data: {signature}}))
     await pending
-    return ws
-}
-
-/**
- * Opens an anonymous connection
- * @param {Function} handleConnection - handler under test
- * @param {string} remoteAddress - socket peer address
- * @param {string} [forwardedFor] - x-forwarded-for header
- * @returns {Promise<object>} the fake socket
- */
-async function connectAnon(handleConnection, remoteAddress, forwardedFor) {
-    const ws = makeFakeSocket()
-    await handleConnection(ws, makeRequest(forwardedFor === undefined ? {} : {'x-forwarded-for': forwardedFor}, remoteAddress))
     return ws
 }
 
@@ -220,7 +211,7 @@ describe('handleConnection', () => {
 
         expect(ws.close).toHaveBeenCalledWith(1008, expect.stringContaining('Request timed out after 10000'))
         expect(container.connectionManager.getNodeConnection(NODE_PUBKEY)).toBeUndefined()
-        expect(container.connectionManager.countByAddress('10.0.0.1')).toBe(0)
+        expect(container.connectionManager.countPendingByPubkey(NODE_PUBKEY)).toBe(0)
     })
 
     test('an unknown pubkey is refused before any handshake', async () => {
@@ -329,105 +320,69 @@ describe('handleConnection', () => {
         expect(container.connectionManager.getNodeConnection(NODE_PUBKEY).isValidated).toBe(true)
     })
 
-    test('the sixth anonymous connection from one address is refused', async () => {
-        const {container, handleConnection} = load()
-        for (let i = 0; i < 5; i++)
-            expect((await connectAnon(handleConnection, '10.0.0.9')).close).not.toHaveBeenCalled()
-        const sixth = await connectAnon(handleConnection, '10.0.0.9')
+    describe('the address a node connection is logged under', () => {
+        const addressOf = (container, kp) => container.connectionManager.getNodeConnection(kp.publicKey()).remoteAddress
 
-        expect(sixth.close).toHaveBeenCalledWith(1008, 'Too many connections from address')
-        expect(container.connectionManager.countByAddress('10.0.0.9')).toBe(5)
-        expect((await connectAnon(handleConnection, '10.0.0.10')).close).not.toHaveBeenCalled()
+        test('behind a trusted proxy it is the forwarded address, from the right-most hop that is not a proxy', async () => {
+            const {container, MessageTypes, handleConnection} = load(['10.0.0.100'])
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[0], '10.0.0.100', '198.51.100.1, 203.0.113.1')
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[1], '10.0.0.100', '203.0.113.2')
+
+            expect(addressOf(container, clusterKeypairs[0])).toBe('203.0.113.1')
+            expect(addressOf(container, clusterKeypairs[1])).toBe('203.0.113.2')
+        })
+
+        test('a forged x-forwarded-for from an untrusted peer is ignored', async () => {
+            const {container, MessageTypes, handleConnection} = load(['10.0.0.100'])
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[0], '10.0.0.9', '203.0.113.99, 10.0.0.100')
+
+            expect(addressOf(container, clusterKeypairs[0])).toBe('10.0.0.9')
+        })
+
+        test('a trusted proxy that forwards no usable address is recorded as itself', async () => {
+            const {container, MessageTypes, handleConnection} = load(['10.0.0.100'])
+            const headers = [undefined, '', 'garbage', '203.0.113.5, garbage', '203.0.113.6, ']
+            for (const [i, header] of headers.entries())
+                await connectNode(handleConnection, MessageTypes, clusterKeypairs[i], '10.0.0.100', header)
+
+            for (let i = 0; i < headers.length; i++)
+                expect(addressOf(container, clusterKeypairs[i])).toBe('10.0.0.100')
+        })
+
+        test('an IPv6 peer with a zone id is recorded under one lowercase spelling', async () => {
+            const {container, MessageTypes, handleConnection} = load(['fe80::100%eth0'])
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[0], 'FE80::9%ETH0')
+            //a trusted proxy written with a zone id is matched too
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[1], 'FE80::100%eth0', '203.0.113.8')
+
+            expect(addressOf(container, clusterKeypairs[0])).toBe('fe80::9%eth0')
+            expect(addressOf(container, clusterKeypairs[1])).toBe('203.0.113.8')
+        })
+
+        test('with no trusted proxies the header never reaches the record', async () => {
+            const {container, MessageTypes, handleConnection} = load()
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[0], '10.0.0.9', '203.0.113.5')
+
+            expect(addressOf(container, clusterKeypairs[0])).toBe('10.0.0.9')
+        })
+
+        test('an IPv4-mapped IPv6 peer is recorded as its IPv4 address, and a mapped proxy is still trusted', async () => {
+            const {container, MessageTypes, handleConnection} = load(['10.0.0.100'])
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[0], '::ffff:10.0.0.50')
+            await connectNode(handleConnection, MessageTypes, clusterKeypairs[1], '::ffff:10.0.0.100', '203.0.113.7')
+
+            expect(addressOf(container, clusterKeypairs[0])).toBe('10.0.0.50')
+            expect(addressOf(container, clusterKeypairs[1])).toBe('203.0.113.7')
+        })
     })
 
-    test('behind a trusted proxy anonymous clients are counted by their forwarded address', async () => {
-        const {container, handleConnection} = load(['10.0.0.100'])
-        for (let i = 0; i < 5; i++) {
-            expect((await connectAnon(handleConnection, '10.0.0.100', '198.51.100.1, 203.0.113.1')).close).not.toHaveBeenCalled()
-            expect((await connectAnon(handleConnection, '10.0.0.100', '203.0.113.2')).close).not.toHaveBeenCalled()
-        }
-        const sixth = await connectAnon(handleConnection, '10.0.0.100', '203.0.113.1')
-
-        expect(sixth.close).toHaveBeenCalledWith(1008, 'Too many connections from address')
-        expect(container.connectionManager.countByAddress('203.0.113.1')).toBe(5)
-        expect(container.connectionManager.countByAddress('203.0.113.2')).toBe(5)
-        expect(container.connectionManager.countByAddress('10.0.0.100')).toBe(0)
-        const ips = container.connectionManager.all().map(c => c.ip)
-        expect(ips.filter(ip => ip === '203.0.113.1')).toHaveLength(5)
-        expect(ips.filter(ip => ip === '203.0.113.2')).toHaveLength(5)
-    })
-
-    test('a forged x-forwarded-for from an untrusted peer is ignored', async () => {
-        const {container, handleConnection} = load(['10.0.0.100'])
-        for (let i = 0; i < 5; i++)
-            expect((await connectAnon(handleConnection, '10.0.0.9', `203.0.113.${i}`)).close).not.toHaveBeenCalled()
-        const sixth = await connectAnon(handleConnection, '10.0.0.9', '203.0.113.99, 10.0.0.100')
-
-        expect(sixth.close).toHaveBeenCalledWith(1008, 'Too many connections from address')
-        const anon = container.connectionManager.all()
-        expect(anon).toHaveLength(5)
-        expect(anon.every(c => c.ip === '10.0.0.9' && c.remoteAddress === '10.0.0.9')).toBe(true)
-    })
-
-    test('a trusted proxy that forwards no usable address counts against the proxy itself', async () => {
-        //a missing, empty or malformed right-most entry stops the walk at the proxy: a client behind it cannot pick
-        //its bucket through a hop the proxy did not write as an address
-        const {container, handleConnection} = load(['10.0.0.100'])
-        for (const header of [undefined, '', 'garbage', '203.0.113.5, garbage', '203.0.113.6, '])
-            expect((await connectAnon(handleConnection, '10.0.0.100', header)).close).not.toHaveBeenCalled()
-        const sixth = await connectAnon(handleConnection, '10.0.0.100', 'not-an-ip')
-
-        expect(sixth.close).toHaveBeenCalledWith(1008, 'Too many connections from address')
-        const anon = container.connectionManager.all()
-        expect(anon.map(c => c.ip)).toEqual(Array(5).fill('10.0.0.100'))
-        expect(anon.map(c => c.remoteAddress)).toEqual(Array(5).fill('10.0.0.100'))
-        expect(container.connectionManager.countByAddress('10.0.0.100')).toBe(5)
-        expect(container.connectionManager.countByAddress('203.0.113.5')).toBe(0)
-    })
-
-    test('an IPv6 peer with a zone id is recorded under one lowercase spelling', async () => {
-        const {container, handleConnection} = load(['fe80::100%eth0'])
-        await connectAnon(handleConnection, 'FE80::9%ETH0')
-        await connectAnon(handleConnection, 'fe80::9%eth0')
-        //a trusted proxy written with a zone id is matched too
-        await connectAnon(handleConnection, 'FE80::100%eth0', '203.0.113.8')
-
-        expect(container.connectionManager.all().map(c => c.ip)).toEqual(['fe80::9%eth0', 'fe80::9%eth0', '203.0.113.8'])
-        expect(container.connectionManager.countByAddress('fe80::9%eth0')).toBe(2)
-    })
-
-    test('with no trusted proxies the header never reaches the channel ip', async () => {
-        const {container, handleConnection} = load()
-        await connectAnon(handleConnection, '10.0.0.9', '203.0.113.5')
-        expect(container.connectionManager.all()[0].ip).toBe('10.0.0.9')
-    })
-
-    test('an IPv4-mapped IPv6 peer is normalised and shares the IPv4 bucket', async () => {
-        const {container, MessageTypes, handleConnection} = load(['10.0.0.100'])
-        for (let i = 0; i < 3; i++)
-            await connectAnon(handleConnection, '::ffff:10.0.0.9')
-        for (let i = 0; i < 2; i++)
-            await connectAnon(handleConnection, '10.0.0.9')
-        const sixth = await connectAnon(handleConnection, '::ffff:10.0.0.9')
-
-        expect(sixth.close).toHaveBeenCalledWith(1008, 'Too many connections from address')
-        expect(container.connectionManager.all().map(c => c.ip)).toEqual(Array(5).fill('10.0.0.9'))
-        //a mapped proxy address is still recognised as the trusted proxy
-        await connectAnon(handleConnection, '::ffff:10.0.0.100', '203.0.113.7')
-        expect(container.connectionManager.countByAddress('203.0.113.7')).toBe(1)
-        //and a node's recorded address is normalised the same way
-        await connectNode(handleConnection, MessageTypes, nodeKeypair, '::ffff:10.0.0.50')
-        expect(container.connectionManager.getNodeConnection(NODE_PUBKEY).remoteAddress).toBe('10.0.0.50')
-    })
-
-    test('an anonymous client is registered without a handshake', async () => {
+    test('a connection without a pubkey is refused and never registered', async () => {
         const {container, handleConnection} = load()
         const ws = makeFakeSocket()
         await handleConnection(ws, makeRequest({}, '10.0.0.9'))
 
         expect(ws.send).not.toHaveBeenCalled()
-        expect(container.connectionManager.all()).toHaveLength(1)
-        expect(container.connectionManager.all()[0].isAnonymous).toBe(true)
-        expect(container.connectionManager.all()[0].remoteAddress).toBe('10.0.0.9')
+        expect(ws.close).toHaveBeenCalledWith(1008, 'pubkey is required')
+        expect(container.connectionManager.all()).toHaveLength(0)
     })
 })
