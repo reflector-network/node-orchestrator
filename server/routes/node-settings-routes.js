@@ -6,7 +6,7 @@ const {badRequest} = require('../errors')
 const {getConnectedNode} = require('./node-relay')
 const {checkGatewayUrls, checkNodeVersionForAdding, validateGatewaysBody, validateGateways, totalValidationBudget} = require('./gateway-validation')
 
-//a POST /validate-gateways body is {urls, validationKey}: it must not pass the POST /gateways shape check, because
+//a POST /validate-gateways body is {urls, validationKey, signingKey}: it must not pass the POST /gateways shape check, because
 //the forwarded message would then clear the node's challenge with `challenge: undefined`. The check only holds because
 //validationKey is required there - an optional field would simply be absent from the captured body
 const gatewaysBodyFields = new Set(['urls', 'challenge', 'signedOnly'])
@@ -184,11 +184,11 @@ function settingsRoutes(app) {
      *                 description: Key 1. Sent in the x-gateway-validation header, and with signingKey only to a gateway that refused a signed probe; never when adding
      *               signingKey:
      *                 type: string
-     *                 description: Key 2, at most 256 characters. The probes are signed with it first, and it is never sent. Without it both probes carry key 1 in the header
+     *                 description: Key 2, at most 256 characters. The probes are signed with it first, and it is never sent. A body without it is refused with 400 before any gateway is asked
      *               adding:
      *                 type: boolean
-     *                 description: The gateways are about to be added. Needs signingKey; only a gateway that takes the signed probes passes, and key 1 is never sent. Refused with 400 while the caller's node reports a version below 0.14.0
-     *             required: [urls, validationKey]
+     *                 description: The gateways are about to be added. Only a gateway that takes the signed probes passes, and key 1 is never sent. Refused with 400 while the caller's node reports a version below 0.14.0
+     *             required: [urls, validationKey, signingKey]
      *     responses:
      *       200:
      *         description: Ok

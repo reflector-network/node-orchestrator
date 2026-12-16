@@ -166,23 +166,10 @@ describe('WebSocket frame caps and pending requests on a dying socket', () => {
 
         expect(res.status).toBe(200)
         expect(JSON.parse(res.body).logFile).toBe(logFile)
-        //the escaping took the frame well past the file size, and past the anonymous cap twice over
+        //the escaping took the frame well past the file size, and past the 1 MiB cap twice over
         expect(frameBytes).toBeGreaterThan(2.3 * 1024 * 1024)
         expect(frameBytes).toBeLessThan(nodeWsServerOptions.maxPayload)
         expect(node.readyState).toBe(WebSocket.OPEN)
-    }, 15000)
-
-    test('an anonymous client is still held to 1 MiB: a 1.5 MB frame closes it with 1009', async () => {
-        const anon = new WebSocket(`ws://127.0.0.1:${port}`)
-        anon.on('error', () => {})
-        clients.push(anon)
-        await new Promise(resolve => anon.once('open', resolve))
-        await waitFor(() => container.connectionManager.all().length === 1)
-        const code = closed(anon)
-
-        anon.send(JSON.stringify({type: MessageTypes.OK, data: 'x'.repeat(1500000)}))
-
-        await expect(code).resolves.toBe(1009)
     }, 15000)
 
     test('a request pending on a node connection is rejected as soon as the socket closes, not at the deadline', async () => {
@@ -345,6 +332,28 @@ describe('a socket the server refuses is released after a short grace, not the 3
         expect(closedAt - started).toBeLessThan(refusedSocketGrace + 1500)
     }, 10000)
 
+    describe('a refused socket is closed', () => {
+        const frameA = Buffer.from([0x81, 0x01, 0x61])
+        const frameB = Buffer.from([0x83, 0x00])
+
+        test.each([
+            ['an invalid key', () => ({pubkey: 'GNOTAKEY'})],
+            ['a valid key that is not registered', () => ({pubkey: Keypair.random().publicKey()})]
+        ])('%s: two frames after the refusal', async (_, makeHeaders) => {
+            for (const frame of [frameA, frameB]) {
+                const uncaught = jest.fn()
+                process.once('uncaughtException', uncaught)
+                const client = open(makeHeaders())
+                await waitFor(() => closeFrame(client.frames) !== null)
+                client.socket.write(frame)
+                await client.closed
+                await new Promise(resolve => setImmediate(resolve))
+                process.removeListener('uncaughtException', uncaught)
+                expect(uncaught).not.toHaveBeenCalled()
+            }
+        }, 10000)
+    })
+
     test('a superseded handshake is destroyed after the grace', async () => {
         const first = open({pubkey, app: 'node'})
         await waitFor(() => first.frames.some(frame => frame.opcode === 0x1)) //its challenge; the channel also pings
@@ -358,19 +367,6 @@ describe('a socket the server refuses is released after a short grace, not the 3
         expect(closeFrame(first.frames)).toEqual({code: 1008, reason: 'Handshake superseded'})
         expect(closedAt - started).toBeGreaterThanOrEqual(refusedSocketGrace - 50)
         expect(closedAt - started).toBeLessThan(refusedSocketGrace + 1500)
-    }, 10000)
-
-    test('an anonymous client over its address cap is destroyed after the grace', async () => {
-        const admitted = Array.from({length: 5}, () => open())
-        await waitFor(() => container.connectionManager.all().length === 5)
-        const started = Date.now()
-        const refused = open()
-
-        const closedAt = await refused.closed
-
-        expect(closeFrame(refused.frames)).toEqual({code: 1008, reason: 'Too many connections from address'})
-        expect(closedAt - started).toBeLessThan(refusedSocketGrace + 1500)
-        expect(admitted.every(client => !client.socket.destroyed)).toBe(true)
     }, 10000)
 
     test('a validated node connection closed by the server keeps the normal close handshake', async () => {
@@ -395,7 +391,7 @@ describe('which upgrades get the node frame cap', () => {
         container.configManager = {hasNode: key => key === pubkey}
     })
 
-    test('the caps: 1 MiB for anonymous clients, 4 MiB for node connections, both without compression', () => {
+    test('the caps: 1 MiB for a claim for an unknown key, 4 MiB for node connections, both without compression', () => {
         expect(wsServerOptions).toEqual({noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false})
         expect(nodeWsServerOptions).toEqual({noServer: true, maxPayload: 4 * 1024 * 1024, perMessageDeflate: false})
     })

@@ -1,3 +1,4 @@
+const crypto = require('crypto')
 const WebSocket = require('ws')
 const {isDebugging} = require('../../domain/utils')
 const ChannelBase = require('./channel-base')
@@ -23,20 +24,26 @@ class IncomingChannelBase extends ChannelBase {
 
     /**
      * Number of consecutive pong timeouts since last proof-of-life.
-     * Reset whenever a pong or any application message arrives.
+     * Reset only by a pong that answers the last ping.
      * @type {number}
      */
     __missedPongs = 0
 
     /**
-     * Timestamp (ms) of the most recent inbound pong or application message.
+     * Timestamp (ms) of the most recent pong that answered a ping.
      * @type {number}
      */
     __lastMessageAt = 0
 
     /**
+     * Random payload of the last ping sent, until a pong answers it
+     * @type {Buffer|null}
+     */
+    __lastPingPayload = null
+
+    /**
      * Client address as connection-handler resolves it: the socket peer, or the address a trusted proxy forwards.
-     * Anonymous connections are capped per address on it; for node connections it is logged only.
+     * It is logged only; node connections are capped per pubkey.
      * @type {string}
      */
     remoteAddress = null
@@ -51,7 +58,7 @@ class IncomingChannelBase extends ChannelBase {
 
     __assignListeners() {
         return super.__assignListeners()
-            .addListener('pong', () => this.__onPong())
+            .addListener('pong', (data) => this.__onPong(data))
     }
 
     __onClose(code, reason) {
@@ -62,17 +69,25 @@ class IncomingChannelBase extends ChannelBase {
         super.__onClose(code, reason)
     }
 
-    __onPong() {
+    /**
+     * Only a pong that carries the payload of the last ping proves the peer alive: the peer has read everything sent
+     * before that ping. A pong nobody asked for, or one with an older payload, is ignored, and each ping counts once.
+     * An application message does not count either
+     * @param {Buffer} data - pong payload
+     * @private
+     */
+    __onPong(data) {
+        const expected = this.__lastPingPayload
+        if (!expected || !Buffer.isBuffer(data) || !expected.equals(data))
+            return
+        this.__lastPingPayload = null
         this.__onProofOfLife()
     }
 
     /**
-     * Treat an inbound pong or application message as proof of peer liveness:
+     * Treat a pong that answered the last ping as proof of peer liveness:
      * clear the in-flight pong timer, reset the missed-pong counter, ensure
      * the next ping is scheduled, and stamp the channel's last-message time.
-     * Mirrors reflector-node's ChannelBase.__onProofOfLife so a steady stream
-     * of gossip does not silently halt the keepalive cycle when a single
-     * pong is lost.
      * @protected
      */
     __onProofOfLife() {
@@ -94,11 +109,15 @@ class IncomingChannelBase extends ChannelBase {
             return
         }
 
+        //a socket that has stayed above the send limit for a minute is closed here too, also when nothing is sent to it
+        if (this.__isOverLimit() && this.__closeIfOverLimitTooLong())
+            return
+
         //4s/attempt tolerates event-loop blocks, TCP retransmits and head-of-line
         //blocking behind larger gossip frames. Three consecutive misses signal a
         //genuinely unresponsive peer (~12s of cold-start silence, up to ~22s
         //after a prior proof-of-life because of the 10s inter-ping delay).
-        //Mirror of reflector-node's ChannelBase.
+        //The timings mirror reflector-node's ChannelBase.
         const timeout = isDebugging() ? 60 * 1000 * 60 : 4000
         this.__pongTimeout = setTimeout(() => {
             this.__missedPongs += 1
@@ -109,12 +128,9 @@ class IncomingChannelBase extends ChannelBase {
             this.__startPingPong()
         }, timeout)
 
-        this.__ws.ping()
-    }
-
-    async __onMessage(data) {
-        this.__onProofOfLife()
-        await super.__onMessage(data)
+        //a fresh payload each time, so only a peer that read this ping can answer it
+        this.__lastPingPayload = crypto.randomBytes(16)
+        this.__ws.ping(this.__lastPingPayload)
     }
 }
 

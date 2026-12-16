@@ -177,3 +177,43 @@ describe('/loki-proxy', () => {
         expect(received).toEqual([])
     })
 })
+
+describe('/loki-proxy refusal log, through the mounted router', () => {
+    const {logAuthFailure, resetAuthFailureLog, getWindowKeys} = require('../server/auth-failure-log')
+    const logger = require('../logger')
+    let app
+
+    beforeAll(async () => {
+        //the real registerLokiProxy mount and an error handler that calls logAuthFailure as server/index.js does
+        app = await new Promise(resolve => {
+            const instance = express()
+            registerLokiProxy(instance, 'http://127.0.0.1:1')
+            //eslint-disable-next-line no-unused-vars
+            instance.use((err, req, res, next) => {
+                if (err.code === 401 || err.code === 403)
+                    logAuthFailure(req, err)
+                res.status(err.code || 500).json({error: err.message})
+            })
+            const server = instance.listen(0, '127.0.0.1', () => resolve(server))
+        })
+    })
+
+    afterAll(() => new Promise(resolve => app.close(resolve)))
+
+    test('refused requests to two paths share one label: one line naming GET /loki-proxy and one map entry', async () => {
+        resetAuthFailureLog()
+        logger.warn.mockClear()
+        const paths = ['/loki-proxy/' + 'a1b2c3d4e5f6g7h8', '/loki-proxy/' + 'z9y8x7w6v5u4t3s2']
+        for (const path of paths)
+            expect((await request(app, 'GET', path)).status).toBe(401)
+
+        expect(logger.warn).toHaveBeenCalledTimes(1)
+        const [line] = logger.warn.mock.calls[0]
+        expect(line).toMatch(/^Refused GET \/loki-proxy -> 401: /)
+        expect(getWindowKeys()).toEqual(['GET /loki-proxy'])
+        for (const path of paths) {
+            expect(line).not.toContain(path.slice('/loki-proxy/'.length))
+            expect(getWindowKeys().join()).not.toContain(path.slice('/loki-proxy/'.length))
+        }
+    })
+})

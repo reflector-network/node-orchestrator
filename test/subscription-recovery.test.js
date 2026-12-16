@@ -113,7 +113,6 @@ function rawEvent(ledger, kind, value) {
         ledgerClosedAt: '2026-09-01T00:00:00Z',
         contractId: '',
         id: `${ledger}-${kind}`,
-        pagingToken: `${ledger}-${kind}`,
         inSuccessfulContractCall: true,
         txHash: '00'.repeat(32),
         topic: [sym('reflector'), sym('triggers'), sym(kind), new Address(owner).toScVal()].map(topic => topic.toXDR('base64')),

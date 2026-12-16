@@ -4,8 +4,7 @@
  * @enum {number}
  */
 const ChannelTypes = {
-    INCOMING: 2,
-    ANON: 10
+    INCOMING: 2
 }
 
 module.exports = ChannelTypes

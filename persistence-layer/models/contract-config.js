@@ -57,8 +57,9 @@ const configEnvelopeSchemaModel = new mongoose.Schema({
         required: false,
         default: false
     },
-    allowEarlySubmission: {type: Boolean}
-}, {timestamps: true})
+    allowEarlySubmission: {type: Boolean},
+    confirmedByNodeReports: {type: Boolean, default: false}
+}, {timestamps: true, minimize: false})
 
 configEnvelopeSchemaModel.methods.toPlainObject = function () {
     return sortObjectKeys({
@@ -72,7 +73,8 @@ configEnvelopeSchemaModel.methods.toPlainObject = function () {
         timestamp: this.timestamp,
         txHash: this.txHash,
         isBlockchainUpdate: this.isBlockchainUpdate,
-        allowEarlySubmission: this.allowEarlySubmission
+        allowEarlySubmission: this.allowEarlySubmission,
+        confirmedByNodeReports: this.confirmedByNodeReports
     })
 }
 

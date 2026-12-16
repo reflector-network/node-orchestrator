@@ -6,7 +6,7 @@
 jest.mock('../domain/container', () => ({
     configManager: {
         allNodePubkeys: () => [],
-        getCurrentConfigs: () => ({currentConfig: {hash: 'CCH', config: {config: {contracts: {}}}}, pendingConfig: null})
+        getCurrentConfigs: () => ({currentConfig: {hash: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', config: {config: {contracts: {}}}}, pendingConfig: null})
     },
     connectionManager: {getNodeConnection: () => null},
     notificationsManager: {report: jest.fn(), clear: jest.fn(), flush: jest.fn().mockResolvedValue(undefined)},
@@ -115,11 +115,12 @@ describe('one node cannot empty the round\'s gateway metrics', () => {
         expect(Object.keys(JSON.parse(nulKeyMetrics))).toEqual([`gw${nul}x`])
     })
 
-    test('an honest node\'s metrics are stored and served back unchanged', async () => {
-        expect(await round({GA: honest(), GB: sending('{"gw":1}')})).toEqual({GA: honestMetrics, GB: {gw: 1}})
+    //nodes since v0.12.0-rc10 send no metrics, and the record keeps no field the node's answer does not name
+    test('metrics a node sends in its statistics are not stored', async () => {
+        expect(await round({GA: honest(), GB: sending('{"gw":1}')})).toEqual({})
     })
 
-    //the dashboard's metrics view reads the newest document, as nodes since v0.12.0-rc10 send no metrics at all
+    //the dashboard's metrics view reads the newest document
     test('a round in which no node sends metrics still stores a document', async () => {
         const withoutMetrics = {isReady: true, send: () => Promise.resolve({currentTime: Date.now(), oracleStatistics: {}})}
         expect(await round({GA: withoutMetrics, GB: withoutMetrics})).toEqual({})
@@ -129,39 +130,17 @@ describe('one node cannot empty the round\'s gateway metrics', () => {
         ['a key holding a NUL byte', nulKeyMetrics],
         ['metrics nested 200 levels deep', JSON.stringify(nested(200))],
         ['more than 512 KiB of metrics', JSON.stringify({pad: 'x'.repeat(600 * 1024)})]
-    ])('a node sending %s loses only its own metrics', async (_, poison) => {
-        expect(await round({GA: sending(poison), GB: honest()})).toEqual({GB: honestMetrics})
-    })
-
-    test('after sending metrics that cannot be stored, a silent or garbled node does not break later saves', async () => {
-        expect(await round({GA: sending(nulKeyMetrics), GB: honest()})).toEqual({GB: honestMetrics})
-        expect(await round({GA: null, GB: honest()})).toEqual({GB: honestMetrics})
-        expect(await round({GA: garbled(), GB: honest()})).toEqual({GB: honestMetrics})
+    ])('a node sending %s does not stop the round from storing its document', async (_, poison) => {
+        expect(await round({GA: sending(poison), GB: honest()})).toEqual({})
+        expect(await round({GA: null, GB: honest()})).toEqual({})
+        expect(await round({GA: garbled(), GB: honest()})).toEqual({})
     })
 
     test('a value held over from an earlier round cannot break a later save', async () => {
         //as it would be held had it ever got past the check on the way in
         statisticsManager.__gatewaysMetrics = {GA: JSON.parse(nulKeyMetrics)}
-        expect(await round({GA: null, GB: honest()})).toEqual({GB: honestMetrics})
+        expect(await round({GA: null, GB: honest()})).toEqual({})
     })
-
-    test('metrics a node sent in an earlier round are not saved again once it goes silent', async () => {
-        expect(await round({GA: sending('{"gw":1}'), GB: honest()})).toEqual({GA: {gw: 1}, GB: honestMetrics})
-        expect(await round({GA: null, GB: honest()})).toEqual({GB: honestMetrics})
-    })
-
-    //Cluster nodes are signers of one Stellar account, and the protocol allows an account at most 20 signers
-    test('twenty nodes each sending the most the limits allow still save in one document', async () => {
-        const padding = {deep: nested(15), pad: ''}
-        const largest = {...padding, pad: 'x'.repeat(512 * 1024 - BSON.calculateObjectSize({gatewaysMetrics: padding}))}
-        expect(BSON.calculateObjectSize({gatewaysMetrics: largest})).toBe(512 * 1024)
-        expect(StatisticsManager.isStorableGatewaysMetrics(largest)).toBe(true)
-        const raw = JSON.stringify(largest)
-        const pubkeys = Array.from({length: 20}, (_, i) => 'G' + String(i).padStart(55, 'A'))
-        const stored = await round(Object.fromEntries(pubkeys.map(pubkey => [pubkey, sending(raw)])))
-        expect(Object.keys(stored)).toEqual(pubkeys)
-        expect(pubkeys.every(pubkey => stored[pubkey].pad === largest.pad)).toBe(true)
-    }, 30000)
 })
 
 describe('a malformed transaction statistics snapshot is moved aside on a real MongoDB', () => {

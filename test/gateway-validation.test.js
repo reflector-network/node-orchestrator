@@ -44,11 +44,10 @@ async function withServer(handler, fn) {
 
 //key 1 is what an old gateway reads from its header; key 2 is what a new gateway checks signatures with
 const keys = {validationKey: 'key-1', signingKey: 'key-2'}
+const needsKey2Text = 'signingKey is required. Load the current admin dashboard to check gateways.'
 const refusal = '{"error":"Request validation failed. Please check your authorization key."}'
 
 const outdatedText = 'Gateway runs 1.0.7; 1.2.0 or later is needed. Create it again with the current script of the admin dashboard'
-//for a caller that sent no key 2: the released dashboard, whose script still makes a gateway with key 1
-const keepsWorkingText = 'Gateway runs 1.0.7 and keeps working. To replace it, update the node to 0.14.0 or later and reload the admin dashboard to get the new script'
 const bothKeysText = 'Gateway refused both keys: the key is wrong, or its clock is more than 2 minutes off. A gateway started with the old key has to be created again with the current script'
 const addingText = 'Gateway did not take a signed request: it is older than 1.2.0, the key is wrong, or its clock is more than 2 minutes off'
 const headerText = 'Gateway takes the key in a header, which a gateway from 1.2.0 on refuses. Create it again with the current script of the admin dashboard'
@@ -219,8 +218,8 @@ describe('validateGatewaysBody', () => {
 
     test('refuses more urls than the node cap', () => {
         const urls = new Array(11).fill(0).map((_, i) => `https://gateway-${i}.example.com`)
-        expect(() => validateGatewaysBody({urls, validationKey: 'k1'})).toThrow('at most 10')
-        expect(validateGatewaysBody({urls: urls.slice(0, 10), validationKey: 'k1'}).urls).toHaveLength(10)
+        expect(() => validateGatewaysBody({urls, validationKey: 'k1', signingKey: 'k2'})).toThrow('at most 10')
+        expect(validateGatewaysBody({urls: urls.slice(0, 10), validationKey: 'k1', signingKey: 'k2'}).urls).toHaveLength(10)
     })
 
     test('refuses non-string entries and a non-string validation key', () => {
@@ -236,21 +235,33 @@ describe('validateGatewaysBody', () => {
     })
 
     test('deduplicates while keeping the order', () => {
-        const body = {urls: ['https://b.example.com', 'https://a.example.com', 'https://b.example.com'], validationKey: 'k1'}
+        const body = {urls: ['https://b.example.com', 'https://a.example.com', 'https://b.example.com'], validationKey: 'k1', signingKey: 'k2'}
         const {urls} = validateGatewaysBody(body)
         expect(urls).toEqual(['https://b.example.com', 'https://a.example.com'])
     })
 
-    test('the body may carry signingKey; adding needs it', () => {
+    test('the body needs signingKey', () => {
         const urls = ['https://a.example.com']
         expect(validateGatewaysBody({urls, validationKey: 'k', signingKey: 's', adding: true}))
             .toEqual({urls, validationKey: 'k', signingKey: 's', adding: true})
-        expect(() => validateGatewaysBody({urls, validationKey: 'k', adding: true}))
-            .toThrow('signingKey is required when a gateway is added')
         expect(() => validateGatewaysBody({urls, validationKey: 'k', signingKey: ''}))
             .toThrow('signingKey must be a non-empty string')
-        expect(validateGatewaysBody({urls, validationKey: 'k'}))
-            .toEqual({urls, validationKey: 'k', signingKey: undefined, adding: false})
+        expect(validateGatewaysBody({urls, validationKey: 'k', signingKey: 's'}))
+            .toEqual({urls, validationKey: 'k', signingKey: 's', adding: false})
+    })
+
+    test('a body without signingKey is refused with the text that asks for the current dashboard', () => {
+        const urls = ['https://a.example.com']
+        for (const extra of [{}, {adding: true}]) {
+            let error
+            try {
+                validateGatewaysBody({urls, validationKey: 'k1', ...extra})
+            } catch (e) {
+                error = e
+            }
+            expect(error.code).toBe(400)
+            expect(error.message).toBe('Bad request. ' + needsKey2Text)
+        }
     })
 
     test('refuses a signing key that is not a string or is longer than 256 characters', () => {
@@ -579,16 +590,14 @@ describe('a signed probe first, key 1 only after it was refused', () => {
         expect(JSON.stringify(seen)).not.toContain('key-2')
     })
 
-    test('a gateway that takes key 1 and reports 1.2.0 is outdated, with or without a signing key', async () => {
+    test('a gateway that takes key 1 and reports 1.2.0 is outdated', async () => {
         //a gateway from 1.2.0 on refuses the key in a header, so one that takes it is not what it says it is
-        for (const sent of [keys, {validationKey: 'key-1'}]) {
-            expect(await withServer(oldGateway([], keys.validationKey, '1.2.0'), url => validateGateway(url, sent))).toEqual({
-                status: 'outdated',
-                version: '1.2.0',
-                kind: 'old',
-                error: headerText
-            })
-        }
+        expect(await withServer(oldGateway([], keys.validationKey, '1.2.0'), url => validateGateway(url, keys))).toEqual({
+            status: 'outdated',
+            version: '1.2.0',
+            kind: 'old',
+            error: headerText
+        })
     })
 
     test('a gateway that refuses both keys says so', async () => {
@@ -671,7 +680,7 @@ describe('a signed probe first, key 1 only after it was refused', () => {
     test('a gateway being added without key 2 is not asked anything', async () => {
         const seen = []
         expect(await withServer(oldGateway(seen), url => validateGateway(url, {validationKey: 'key-1'}, undefined, true)))
-            .toEqual({status: 'unreachable', error: 'signingKey is required when a gateway is added'})
+            .toEqual({status: 'unreachable', error: needsKey2Text})
         expect(seen).toEqual([])
     })
 
@@ -694,25 +703,24 @@ describe('a signed probe first, key 1 only after it was refused', () => {
         expect((await withServer(changed, url => validateGateway(url, keys))).status).toBe('unreachable')
     })
 
-    test('without a signing key the gateways are probed with key 1, as before', async () => {
-        const seen = []
-        const result = await withServer(oldGateway(seen), async url => (await validateGateways([url], {validationKey: 'key-1'}))[url])
-        //a caller without key 2 runs the released dashboard, whose script makes a gateway with key 1 that a new image
-        //refuses: so the advice is to update the node and reload the page first, never to use that script
-        expect(result).toEqual({status: 'outdated', version: '1.0.7', kind: 'old', error: keepsWorkingText})
-        expect(result.error).not.toContain('current script')
-        expect(seen).toHaveLength(2)
-        for (const headers of seen) {
-            expect(headers['x-gateway-validation']).toBe('key-1')
-            expect(headers['x-gateway-signature']).toBeUndefined()
-            expect(headers['x-gateway-timestamp']).toBeUndefined()
+    test('a check without key 2 asks no gateway', async () => {
+        for (const adding of [false, true]) {
+            safeGetJson.mockClear?.()
+            const seen = []
+            const result = await withServer(oldGateway(seen), async url => {
+                const answer = await validateGateways([url, url + '/other'], {validationKey: 'key-1'}, undefined, adding)
+                expect(answer).toEqual({
+                    [url]: {status: 'unreachable', error: needsKey2Text},
+                    [url + '/other']: {status: 'unreachable', error: needsKey2Text}
+                })
+                return answer
+            })
+            expect(result).toBeDefined()
+            expect(seen).toEqual([])
         }
-        //a new gateway refuses the key, and the answer is the one it has always been
-        const fresh = []
-        expect(await withServer(newGateway(fresh), url => validateGateway(url, {validationKey: 'key-1'})))
-            .toEqual({status: 'unreachable', error: 'Gateway request failed'})
-        expect(fresh).toHaveLength(1)
-        expect(fresh[0]['x-gateway-signature']).toBeUndefined()
+        //an empty key counts as none
+        expect(await validateGateway('http://127.0.0.1:9', {validationKey: 'key-1', signingKey: ''}))
+            .toEqual({status: 'unreachable', error: needsKey2Text})
     })
 })
 

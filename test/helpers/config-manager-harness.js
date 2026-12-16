@@ -1,6 +1,6 @@
 /*eslint-disable no-undef */
 const path = require('path')
-const {createHash} = require('crypto')
+const {createHash, generateKeyPairSync} = require('crypto')
 const {Keypair} = require('@stellar/stellar-sdk')
 const {sortObjectKeys} = require('@reflector/reflector-shared')
 const constants = require('../constants')
@@ -10,6 +10,12 @@ const root = path.resolve(__dirname, '..', '..')
 const FAR_FUTURE = Date.now() + 1000 * 60 * 60 * 24 * 365
 
 const CONTRACT_ID = 'CAA2NN3TSWQFI6TZVLYM7B46RXBINZFRXZFP44BM2H6OHOPRXD5OASUW'
+
+/**
+ * Cluster secret the shared config check accepts: base64 of a 2048-bit PKCS#8 RSA private key, made once per test run
+ */
+const clusterSecret = generateKeyPairSync('rsa', {modulusLength: 2048})
+    .privateKey.export({type: 'pkcs8', format: 'der'}).toString('base64')
 
 let nonceCounter = Date.now()
 
@@ -36,7 +42,7 @@ function buildConfig(nodeKps) {
         const pubkey = kp.publicKey()
         config.nodes[pubkey] = {pubkey, url: `ws://127.0.0.1:300${i}`, domain: `trusted-node-${i}.com`}
     })
-    config.clusterSecret = 'seed-cluster-secret'
+    config.clusterSecret = clusterSecret
     return config
 }
 
@@ -228,7 +234,8 @@ async function loadConfigManager({docs = [], nodeKps, now}) {
         jest.setSystemTime(now)
     const model = createModelMock(docs)
     const notificationProvider = {notify: jest.fn().mockResolvedValue(undefined), notifyNode: jest.fn().mockResolvedValue(undefined)}
-    const container = {connectionManager: {removeByPubkey: jest.fn()}, logTokenProvider: {revoke: jest.fn()}}
+    const container = {connectionManager: {removeByPubkey: jest.fn()}, logTokenProvider: {revoke: jest.fn()},
+        statisticsManager: {getConfigHashReports: jest.fn(() => new Map())}}
     const signatureNonces = new Map()
     const nonceProvider = {
         get: jest.fn(() => Promise.resolve(0)),
@@ -260,6 +267,7 @@ async function loadConfigManager({docs = [], nodeKps, now}) {
 
 module.exports = {
     FAR_FUTURE,
+    clusterSecret,
     CONTRACT_ID,
     getNodeKeypairs,
     buildConfig,

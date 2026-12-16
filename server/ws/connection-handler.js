@@ -5,7 +5,6 @@ const {resolveClientAddress} = require('../../utils/client-address')
 const container = require('../../domain/container')
 const MessageTypes = require('./handlers/message-types')
 const IncomingChannel = require('./incoming-channel')
-const AnonIncomingChannel = require('./anon-incoming-channel')
 
 /**
  * Deadline for the challenge-response handshake, in ms
@@ -20,8 +19,9 @@ const handshakeTimeout = 10000
 const refusedSocketGrace = 1000
 
 /**
- * Options for the WebSocketServer that anonymous clients connect to. They only receive configuration broadcasts, so
- * what they send is small and 1 MiB is generous; compression is off because it costs CPU per connection.
+ * Options for the WebSocketServer that takes an upgrade claiming a key the orchestrator does not know. The claim is
+ * refused right after the upgrade, so what it sends is small and 1 MiB is generous; compression is off because it
+ * costs CPU per connection.
  */
 const wsServerOptions = {
     noServer: true,
@@ -48,10 +48,10 @@ const nodeWsServerOptions = {
 }
 
 /**
- * The address a connection is counted and logged under. Anonymous connections are capped per address, so it must not
- * be forgeable: it is the socket peer, normalised, and `x-forwarded-for` is read only when that peer is listed in the
- * `trustedProxies` app config setting (see utils/client-address.js). Node connections are capped per pubkey and use it
- * for logs only, so the WebSocket port works both exposed directly and behind a TLS-terminating proxy.
+ * The address a connection is logged under: the socket peer, normalised, and `x-forwarded-for` is read only when that
+ * peer is listed in the `trustedProxies` app config setting (see utils/client-address.js), so a client cannot choose
+ * the address in the logs. Node connections are capped per pubkey, never per address, so the WebSocket port works both
+ * exposed directly and behind a TLS-terminating proxy.
  * @param {http.IncomingMessage} req - upgrade request
  * @returns {string}
  */
@@ -61,9 +61,18 @@ function getRemoteAddress(req) {
 }
 
 /**
+ * Whether an upgrade carries a pubkey header at all. An upgrade without one is answered 401 before any socket is made
+ * (server/index.js): only node keys connect to the WebSocket.
+ * @param {http.IncomingMessage} req - upgrade request
+ * @returns {boolean}
+ */
+function hasNodeKey(req) {
+    return !!req.headers.pubkey
+}
+
+/**
  * Whether an upgrade goes to the node WebSocketServer and its larger frame cap: it must name a registered node key.
- * Any other upgrade, a claim for an unknown key included, gets the anonymous cap, and handleConnection refuses the
- * unknown key right after the upgrade as before.
+ * A claim for an unknown key gets the 1 MiB cap, and handleConnection refuses it right after the upgrade.
  * @param {http.IncomingMessage} req - upgrade request
  * @returns {boolean}
  */
@@ -101,36 +110,33 @@ async function sendLogToken(connection) {
 }
 
 /**
- * Handles a new WebSocket connection. A node connection is registered only after its handshake response verified;
- * an anonymous connection is registered right away.
+ * Handles a new WebSocket connection. A node connection is registered only after its handshake response verified.
  * @param {WebSocket} ws - accepted socket
  * @param {http.IncomingMessage} req - upgrade request
  */
 async function handleConnection(ws, req) {
     const remoteAddress = getRemoteAddress(req)
     let connection = null
+    //the error listener comes first; ws closes the socket after an error
+    ws.on('error', err => logger.debug({msg: 'Socket error', remoteAddress, err: err.message}))
     try {
         const {pubkey, app} = req.headers
-        if (pubkey) {
-            if (!StrKey.isValidEd25519PublicKey(pubkey))
-                throw new ValidationError('pubkey is invalid')
-            if (!container.configManager.hasNode(pubkey))
-                throw new ValidationError('pubkey is not registered')
-            connection = new IncomingChannel(ws, pubkey, app === 'node')
-        } else {
-            connection = new AnonIncomingChannel(ws, remoteAddress)
-        }
+        if (!pubkey)
+            throw new ValidationError('pubkey is required')
+        if (!StrKey.isValidEd25519PublicKey(pubkey))
+            throw new ValidationError('pubkey is invalid')
+        if (!container.configManager.hasNode(pubkey))
+            throw new ValidationError('pubkey is not registered')
+        connection = new IncomingChannel(ws, pubkey, app === 'node')
         connection.remoteAddress = remoteAddress
         container.connectionManager.track(connection)
-        if (!connection.isAnonymous) {
-            await connection.send({type: MessageTypes.HANDSHAKE_REQUEST, data: {payload: connection.authPayload}}, handshakeTimeout)
-            if (!connection.isValidated)
-                throw new ValidationError('Handshake failed')
-        }
+        await connection.send({type: MessageTypes.HANDSHAKE_REQUEST, data: {payload: connection.authPayload}}, handshakeTimeout)
+        if (!connection.isValidated)
+            throw new ValidationError('Handshake failed')
         container.connectionManager.add(connection)
         if (connection.isNode)
             sendLogToken(connection)
-        logger.debug(`New connection from ${connection.ip || connection.pubkey} established`)
+        logger.debug(`New connection from ${connection.pubkey} established`)
     } catch (e) {
         if (!(e instanceof ValidationError) && !e.timeout && !e.isPeerError && !e.connectionClosed)
             logger.error(e)
@@ -153,5 +159,6 @@ module.exports = {
     refusedSocketGrace,
     wsServerOptions,
     nodeWsServerOptions,
-    isNodeUpgrade
+    isNodeUpgrade,
+    hasNodeKey
 }

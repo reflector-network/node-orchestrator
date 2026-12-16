@@ -18,6 +18,8 @@ const minGatewayVersion = '1.2.0'
 //the first node release that signs its gateway requests. A new gateway takes signed requests only, so a node below this
 //would be refused by it and lose part of its price requests
 const minNodeVersionForNewGateways = '0.14.0'
+//what a check without key 2 is answered with: a page that sends none is older than the key and has to be reloaded
+const keyTwoRequiredText = 'signingKey is required. Load the current admin dashboard to check gateways.'
 
 /**
  * @param {any} version - version text
@@ -93,7 +95,7 @@ function checkGatewayUrls(urls) {
  * Validate the POST /validate-gateways body before anything reaches the network
  * @param {any} body - request body
  * @returns {{urls: string[], validationKey: string, signingKey: string, adding: boolean}} deduplicated urls in
- * submission order, key 1, key 2 (undefined when the caller sent none), and whether the gateways are about to be added
+ * submission order, key 1, key 2, and whether the gateways are about to be added
  */
 function validateGatewaysBody(body) {
     const {urls, validationKey, signingKey, adding = false} = body || {}
@@ -107,14 +109,13 @@ function validateGatewaysBody(body) {
     //so a body that may leave it out is a body the /gateways allowed-keys check accepts and forwards
     if (typeof validationKey !== 'string' || !validationKey || validationKey.length > maxValidationKeyLength)
         throw badRequest('validationKey must be a non-empty string')
-    //optional, so the released dashboard, which sends key 1 only, gets the probes it always got
-    if (signingKey !== undefined && (typeof signingKey !== 'string' || !signingKey || signingKey.length > maxValidationKeyLength))
+    //every check needs key 2; a body without it is refused before any gateway is asked
+    if (signingKey === undefined)
+        throw badRequest(keyTwoRequiredText)
+    if (typeof signingKey !== 'string' || !signingKey || signingKey.length > maxValidationKeyLength)
         throw badRequest('signingKey must be a non-empty string')
     if (typeof adding !== 'boolean')
         throw badRequest('adding must be a boolean')
-    //a gateway being added has to prove it holds key 2, and without key 2 there is nothing to prove it with
-    if (adding && signingKey === undefined)
-        throw badRequest('signingKey is required when a gateway is added')
     //a url every node would refuse is refused here as well, rather than probed and reported healthy
     checkGatewayUrls(urls)
     return {urls: [...new Set(urls)], validationKey, signingKey, adding}
@@ -152,7 +153,7 @@ function refusal(message) {
  * answer to the signed version probe does not check, a 407 or an answer without a valid signature, is asked again
  * with key 1 in the x-gateway-validation header, the way an old gateway reads it, and one that takes key 1 is
  * outdated. Such an answer could be made up to obtain key 1, so a gateway that is being added gets the signed probes
- * only. Without key 2 both probes carry key 1 in the header, as they did before gateways signed.
+ * only. Without key 2 nothing is asked: the answer is a refusal that asks for the current admin dashboard.
  * @param {string} address - gateway base url
  * @param {{validationKey: string, signingKey: string}} [keys] - key 1, which goes in the header, and key 2, which signs
  * and is never sent
@@ -164,18 +165,18 @@ function refusal(message) {
 async function validateGateway(address, keys = {}, signal, adding = false) {
     const {validationKey, signingKey} = keys
     const info = {status: 'unreachable'}
-    //key 1 goes in the header from the first probe only when the caller sent no key 2
-    let keyInHeader = signingKey === undefined
+    //key 1 goes in the header only after a signed probe was refused
+    let keyInHeader = false
     try {
+        //before the address is looked at and before any probe, for every caller of this function
+        if (typeof signingKey !== 'string' || !signingKey)
+            throw refusal(keyTwoRequiredText)
         validateRequestUrl(address)
-        //a gateway being added is never sent key 1, and without key 2 there is nothing else to ask it with
-        if (adding && signingKey === undefined)
-            throw refusal('signingKey is required when a gateway is added')
         //what is signed is the path and query as they are sent, below the gateway's own base path
         const basePath = new URL(address).pathname.replace(/\/+$/, '')
         const probe = url => {
             if (keyInHeader)
-                return safeGetJson(url, {signal, headers: validationKey === undefined ? {} : {'x-gateway-validation': validationKey}})
+                return safeGetJson(url, {signal, headers: {'x-gateway-validation': validationKey}})
             const sent = new URL(url)
             const target = sent.pathname.slice(basePath.length) + sent.search
             return safeGetJson(url, {signal, gatewaySignature: {key: signingKey, target}})
@@ -216,15 +217,10 @@ async function validateGateway(address, keys = {}, signal, adding = false) {
         info.status = 'healthy'
         //the dashboard shows any status other than healthy as a warning with its text. A gateway from 1.2.0 on takes
         //signed requests only, so a new image with the old key is not enough: the advice is to create it again
-        if (keyInHeader && validationKey !== undefined && !isOld) {
+        if (keyInHeader && !isOld) {
             //it took key 1, which a gateway of the version it names refuses: that answer is not signed and proves nothing
             info.status = 'outdated'
             info.error = `Gateway takes the key in a header, which a gateway from ${minGatewayVersion} on refuses. Create it again with the current script of the admin dashboard`
-        } else if (isOld && signingKey === undefined) {
-            //a caller without key 2 runs a dashboard released before it, whose script makes a gateway with key 1 that a
-            //new gateway refuses: the operator has to update the node and reload the page before replacing anything
-            info.status = 'outdated'
-            info.error = `Gateway runs ${info.version} and keeps working. To replace it, update the node to ${minNodeVersionForNewGateways} or later and reload the admin dashboard to get the new script`
         } else if (isOld) {
             //it works, and it still lacks the fixes of the releases after it
             info.status = 'outdated'

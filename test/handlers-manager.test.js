@@ -38,7 +38,7 @@ describe('HandlersManager', () => {
     })
 
     test('throws when handler does not support channel type', async () => {
-        const channel = {isValidated: true, type: ChannelTypes.ANON}
+        const channel = {isValidated: true, type: 99}
         const message = {type: MessageTypes.HANDSHAKE_RESPONSE}
 
         await expect(manager.handle(channel, message)).rejects.toThrow(/not supported for channel/)
@@ -78,7 +78,7 @@ describe('HandlersManager', () => {
 
 test('an unsupported channel type is reported by number, not by the channel object', async () => {
     const manager = new HandlersManager()
-    const channel = {type: ChannelTypes.ANON, isValidated: true, toString: () => 'should not be used'}
+    const channel = {type: 99, isValidated: true, toString: () => 'should not be used'}
     await expect(manager.handle(channel, {type: MessageTypes.CONFIG_REQUEST}))
-        .rejects.toThrow(`Message type ${MessageTypes.CONFIG_REQUEST} is not supported for channel type ${ChannelTypes.ANON}`)
+        .rejects.toThrow(`Message type ${MessageTypes.CONFIG_REQUEST} is not supported for channel type 99`)
 })

@@ -32,8 +32,10 @@ const maxMetricsPageSize = 100
 const txHashPattern = /^[0-9a-f]{64}$/
 //a node's clock may drift this far from ours before TIME_SHIFT is raised
 const maxClockDrift = 5000
-//Nodes before v0.12.0-rc10 send gatewaysMetrics as {info, metrics: [<gateway /metrics body> | 'n/a']}, and later nodes
-//send none. The deepest branch of a gateway body is dataStreams.<host>.urls.<url>.statusCodes, 8 levels of nesting in
+//Nodes before v0.12.0-rc10 send gatewaysMetrics as {info, metrics: [<gateway /metrics body> | 'n/a']}; nodes from 0.12 send
+//none. normalizeNodeStatistics drops the field for every node, so no node's metrics reach the store step below, and a
+//round in which a node answers stores a document without metrics. The bounds below stay for that step.
+//The deepest branch of a gateway body is dataStreams.<host>.urls.<url>.statusCodes, 8 levels of nesting in
 //all. Twice that leaves room for a gateway that nests further and stays far below the 178 levels MongoDB stores under
 //data.<pubkey> of the metrics document.
 const maxGatewaysMetricsDepth = 16
@@ -43,28 +45,96 @@ const maxGatewaysMetricsDepth = 16
 //window, so this still holds some 4,000 of them.
 const maxGatewaysMetricsSize = 512 * 1024
 
+const maxTextLength = 64
+const contractNumberFields = {
+    [ContractTypes.ORACLE]: ['lastOracleTimestamp'],
+    [ContractTypes.ORACLE_BEAM]: ['lastOracleTimestamp'],
+    [ContractTypes.SUBSCRIPTIONS]: ['lastSubscriptionId', 'triggerTimestamp'],
+    [ContractTypes.DAO]: ['lastBallotId', 'lastUnlock']
+}
+
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
 /**
- * Validate and sanitise one node's statistics response. Everything below comes from a peer, so a response that is not
- * shaped as expected drops that node from the round instead of throwing inside the shared loop.
+ * @param {any} value - a field of a node's answer
+ * @returns {number|null} the value when it is a non-negative safe integer, else null
+ */
+function countOrNull(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+/**
+ * @param {any} value - a field of a node's answer
+ * @returns {string|null} the value when it is a string of at most maxTextLength characters, else null
+ */
+function shortTextOrNull(value) {
+    return typeof value === 'string' && value.length <= maxTextLength ? value : null
+}
+
+/**
+ * @param {any} value - a config hash a node reports
+ * @returns {string|null} the value when it is a config hash (64 lowercase hex characters), else null
+ */
+function configHashOrNull(value) {
+    return typeof value === 'string' && txHashPattern.test(value) ? value : null
+}
+
+/**
+ * Keep the fields a node reports for the contracts of the current config, each with its type and bound.
+ * @param {any} raw - a node's contractStatistics or oracleStatistics
+ * @param {Map<string, string>} contracts - contract id to type, from the current config
+ * @param {boolean} withOracleId - add oracleId to each entry, as the legacy copy has it
+ * @returns {object|null} the entries by contract id; null when the node sent no object, so the reader can fall back to the
+ * other field
+ */
+function normalizeContractStatistics(raw, contracts, withOracleId) {
+    if (!isPlainObject(raw))
+        return null
+    const entries = []
+    for (const [contractId, entry] of Object.entries(raw)) {
+        if (!contracts.has(contractId) || !isPlainObject(entry))
+            continue
+        const type = contracts.get(contractId)
+        const item = {
+            contractId,
+            type,
+            isInitialized: typeof entry.isInitialized === 'boolean' ? entry.isInitialized : null,
+            lastProcessedTimestamp: countOrNull(entry.lastProcessedTimestamp),
+            totalProcessed: countOrNull(entry.totalProcessed),
+            submittedTransactions: countOrNull(entry.submittedTransactions)
+        }
+        for (const field of contractNumberFields[type] || [])
+            item[field] = countOrNull(entry[field])
+        if (type === ContractTypes.SUBSCRIPTIONS)
+            item.syncDataHash = shortTextOrNull(entry.syncDataHash)
+        if (withOracleId)
+            item.oracleId = contractId
+        entries.push([contractId, item])
+    }
+    //fromEntries defines each key as an own property, where assigning a peer's "__proto__" key would run the prototype
+    //setter instead of storing the entry
+    return Object.fromEntries(entries)
+}
+
+/**
+ * Build one node's statistics record from the fields the node reports, each with a type and a bound. Everything below
+ * comes from a peer, so a response that is not shaped as expected drops that node from the round instead of throwing
+ * inside the shared loop, and any field not named here is dropped.
  * @param {any} statistics - raw response from the node
+ * @param {{nodeKeys: Set<string>, contracts: Map<string, string>}} current - node keys and contracts (id to type) of the current config
  * @returns {object|null} sanitised statistics, or null when the response is unusable
  */
-function normalizeNodeStatistics(statistics) {
-    if (!statistics || typeof statistics !== 'object' || Array.isArray(statistics))
+function normalizeNodeStatistics(statistics, {nodeKeys, contracts}) {
+    if (!isPlainObject(statistics))
         return null
-    if (typeof statistics.currentTime !== 'number' || !Number.isFinite(statistics.currentTime))
+    if (countOrNull(statistics.currentTime) === null)
         return null
-    const oracleEntries = []
-    const rawOracleStatistics = statistics.oracleStatistics
-    if (rawOracleStatistics !== undefined) {
-        if (!rawOracleStatistics || typeof rawOracleStatistics !== 'object' || Array.isArray(rawOracleStatistics))
-            return null
-        for (const [oracleId, entry] of Object.entries(rawOracleStatistics)) {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry))
-                return null
-            oracleEntries.push([oracleId, {...entry, oracleId}])
-        }
-    }
+    //null when the node sent no list, so the dashboard shows n/a and not an empty list
+    const connectedNodes = Array.isArray(statistics.connectedNodes)
+        ? [...new Set(statistics.connectedNodes.filter(key => typeof key === 'string' && nodeKeys.has(key)))]
+        : null
     const connectionIssues = Array.isArray(statistics.connectionIssues)
         ? statistics.connectionIssues
             .filter(issue => typeof issue === 'string')
@@ -73,25 +143,30 @@ function normalizeNodeStatistics(statistics) {
         : []
     const processedEntries = []
     const rawProcessedHashes = statistics.processedHashes
-    if (rawProcessedHashes && typeof rawProcessedHashes === 'object' && !Array.isArray(rawProcessedHashes)) {
+    if (isPlainObject(rawProcessedHashes)) {
         for (const [contractId, hashes] of Object.entries(rawProcessedHashes)) {
-            if (!Array.isArray(hashes))
+            if (!contracts.has(contractId) || !Array.isArray(hashes))
                 continue
             const valid = hashes.filter(hash => typeof hash === 'string' && txHashPattern.test(hash)).slice(0, maxProcessedHashes)
             if (valid.length > 0)
                 processedEntries.push([contractId, valid])
         }
     }
-    //fromEntries defines each key as an own property, where assigning a peer's "__proto__" key would run the prototype
-    //setter instead of storing the entry
     return {
-        ...statistics,
-        oracleStatistics: Object.fromEntries(oracleEntries),
+        startTime: countOrNull(statistics.startTime),
+        uptime: countOrNull(statistics.uptime),
+        currentTime: statistics.currentTime,
+        lastProcessedTimestamp: countOrNull(statistics.lastProcessedTimestamp),
+        totalProcessed: countOrNull(statistics.totalProcessed),
+        submittedTransactions: countOrNull(statistics.submittedTransactions),
+        connectedNodes,
+        contractStatistics: normalizeContractStatistics(statistics.contractStatistics, contracts, false),
+        oracleStatistics: normalizeContractStatistics(statistics.oracleStatistics, contracts, true),
         connectionIssues,
         processedHashes: Object.fromEntries(processedEntries),
-        currentConfigHash: typeof statistics.currentConfigHash === 'string' ? statistics.currentConfigHash : null,
-        pendingConfigHash: typeof statistics.pendingConfigHash === 'string' ? statistics.pendingConfigHash : null,
-        version: typeof statistics.version === 'string' ? statistics.version : null,
+        currentConfigHash: configHashOrNull(statistics.currentConfigHash),
+        pendingConfigHash: configHashOrNull(statistics.pendingConfigHash),
+        version: shortTextOrNull(statistics.version),
         timeshift: 0,
         dataFetch: normalizeDataFetch(statistics.dataFetch)
     }
@@ -238,7 +313,7 @@ function collectIssues(nodeStatistics, configData) {
             && isApprovedBy(configData.pendingConfig, pubkey)) {
             perNode[issueTypes.WRONG_PENDING_CONFIG] = new IssueRecord(issueTypes.WRONG_PENDING_CONFIG, 'Node does not hold the pending update although you approved it. Check the node log: it says why the node did not schedule the update.', now)
         }
-        for (const {lastOracleTimestamp, oracleId} of Object.values(stats.oracleStatistics)) {
+        for (const {lastOracleTimestamp, oracleId} of Object.values(stats.oracleStatistics || {})) {
             if (!isPlausibleOracleTimestamp(lastOracleTimestamp, now))
                 continue
             if (!oracleReports.has(oracleId))
@@ -308,6 +383,9 @@ class StatisticsManager {
     __issues = {nodeIssues: {}, clusterIssues: {}, oracleIssues: {}}
     //pubkey -> the last version the node's statistics carried, kept in memory only and across rounds the node misses
     __lastNodeVersions = new Map()
+    //pubkey -> the config hash of the node's last valid statistics and when they arrived, in memory only and kept across
+    //rounds the node misses
+    __configHashReports = new Map()
 
     /**
      * @param {string} pubkey - node public key
@@ -315,6 +393,14 @@ class StatisticsManager {
      */
     getLastNodeVersion(pubkey) {
         return this.__lastNodeVersions.get(pubkey)
+    }
+
+    /**
+     * @return {Map<string, {currentConfigHash: string|null, receivedAt: number}>} the config hash each node reported in
+     * its last valid statistics, with the time they arrived
+     */
+    getConfigHashReports() {
+        return this.__configHashReports
     }
 
     /**
@@ -425,6 +511,12 @@ class StatisticsManager {
     async __requestStatistics() {
         try {
             const nodes = container.configManager.allNodePubkeys()
+            //read once: the same config serves the contract filter, contractsInfo and the issues of the round
+            const configData = container.configManager.getCurrentConfigs()
+            //a legacy price oracle is serialised without a type
+            const contractTypes = Object.entries(configData?.currentConfig?.config.config.contracts || {})
+                .map(([contractId, contract]) => [contractId, contract.type || ContractTypes.ORACLE])
+            const current = {nodeKeys: new Set(nodes), contracts: new Map(contractTypes)}
             const requests = []
             for (const pubkey of nodes) {
                 const channel = container.connectionManager.getNodeConnection(pubkey)
@@ -432,11 +524,15 @@ class StatisticsManager {
                     const result = {pubkey, statistics: null}
                     try {
                         if (channel && channel.isReady) {
-                            const statisticsData = normalizeNodeStatistics(await channel.send({type: MessageTypes.STATISTICS_REQUEST}))
+                            const statisticsData = normalizeNodeStatistics(await channel.send({type: MessageTypes.STATISTICS_REQUEST}), current)
                             if (!statisticsData) {
                                 logger.warn(`Node ${pubkey} returned a malformed statistics response`)
                             } else {
                                 statisticsData.timeshift = Date.now() - statisticsData.currentTime
+                                this.__configHashReports.set(pubkey, {
+                                    currentConfigHash: statisticsData.currentConfigHash,
+                                    receivedAt: Date.now()
+                                })
                                 result.statistics = statisticsData
                             }
                         }
@@ -475,7 +571,6 @@ class StatisticsManager {
 
             await this.__saveMetrics()
 
-            const configData = container.configManager.getCurrentConfigs()
             const issuesData = collectIssues(nodeStatistics, configData)
             this.__judgeDataFetch(dataFetch, nodes)
             for (const [pubkey, records] of Object.entries(this.__fetchIssueRecords.nodes)) {
@@ -492,7 +587,7 @@ class StatisticsManager {
                 pendingConfigHash: configData?.pendingConfig?.hash,
                 contractsInfo: Object.fromEntries(
                     Object.entries(configData?.currentConfig?.config.config.contracts || {})
-                        .map(([contractId, contract]) => [contractId, {type: contract.type, timeframe: contract.timeframe}])),
+                        .map(([contractId, contract]) => [contractId, {type: contract.type || ContractTypes.ORACLE, timeframe: contract.timeframe}])),
                 fetchIssues: this.__fetchIssueLines
             }
             this.__processIssues(issuesData, nodes.length)

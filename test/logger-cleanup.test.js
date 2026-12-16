@@ -41,6 +41,12 @@ describe('redactString', () => {
         expect(redactString(`secret: ${pem}`)).toBe('secret: [redacted]')
     })
 
+    test('a URL followed directly by a PEM key loses the key', () => {
+        const result = redactString('https://h/x-----BEGIN RSA PRIVATE KEY-----MIIabcdef-----END RSA PRIVATE KEY-----')
+        expect(result).not.toContain('MII')
+        expect(result).toContain('https://h')
+    })
+
     test('masks bearer and basic credentials', () => {
         expect(redactString('authorization: Basic c2VjcmV0OnBhc3M=')).toBe('authorization: [redacted]')
         expect(redactString('authorization: Bearer abc.def-ghi')).toBe('authorization: [redacted]')
@@ -59,6 +65,84 @@ describe('redactString', () => {
         const masked = redactString('peer 2001:db8:85a3::8a2e:370:7334 connected')
         expect(masked).toContain('2001:***:7334')
         expect(masked).not.toContain('85a3')
+    })
+
+    test('a string of 8,191 characters is redacted whole', () => {
+        const seed = 'SAPXRLLSLC5WLVW5YPDCGQYBDTZV6TJEXXXQCGFLHUFKG5AXGEN7KEKY'
+        const value = 'a '.repeat(4000) + seed + ' ' + 'b'.repeat(8191 - 8000 - seed.length - 1)
+        expect(value.length).toBe(8191)
+        const result = redactString(value)
+        expect(result).not.toContain(seed)
+        expect(result).not.toContain('[cut]')
+        expect(result.endsWith('b')).toBe(true)
+    })
+
+    test('a longer string is cut to 8,192 characters with a mark before any pattern runs', () => {
+        expect(redactString('a'.repeat(20000))).toBe('a'.repeat(8192) + ' [cut]')
+    })
+
+    test('a long run of key headers is cut and redacted', () => {
+        const input = '-----BEGIN RSA PRIVATE KEY-----'.repeat(Math.ceil(20000 / 31))
+        const result = redactString(input)
+        expect(result).toBe('[redacted] [cut]')
+    })
+
+    test('a private key in a short message is redacted', () => {
+        const {generateKeyPairSync} = require('crypto')
+        const {privateKey} = generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            privateKeyEncoding: {type: 'pkcs1', format: 'pem'},
+            publicKeyEncoding: {type: 'pkcs1', format: 'pem'}
+        })
+        expect(redactString('failed with ' + privateKey.trim() + ' end')).toBe('failed with [redacted] end')
+    })
+
+    describe('a secret at the cut point', () => {
+        const {generateKeyPairSync} = require('crypto')
+        const {Keypair} = require('@stellar/stellar-sdk')
+        const pem = () => generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            privateKeyEncoding: {type: 'pkcs1', format: 'pem'},
+            publicKeyEncoding: {type: 'pkcs1', format: 'pem'}
+        }).privateKey.trim()
+        const bodyLines = key => key.split('\n').slice(1, -1)
+
+        test('a private key that straddles 8,192 leaves no line of its body', () => {
+            const key = pem()
+            const result = redactString('a'.repeat(8192 - 100) + key + 'b'.repeat(9000))
+            for (const line of bodyLines(key))
+                expect(result).not.toContain(line)
+            expect(result.endsWith(' [cut]')).toBe(true)
+            expect(result.length).toBeLessThanOrEqual(8192 + ' [cut]'.length)
+        })
+
+        test('a secret seed that straddles 8,192 leaves no 10-character run', () => {
+            const seed = Keypair.random().secret()
+            const result = redactString('a'.repeat(8192 - 21) + ' ' + seed + ' ' + 'b'.repeat(9000))
+            for (let i = 0; i + 10 <= seed.length; i++)
+                expect(result).not.toContain(seed.substring(i, i + 10))
+        })
+
+        test('a seed that straddles the end of the 16,384 window after a long URL path leaves no 10-character run', () => {
+            const seed = Keypair.random().secret()
+            const result = redactString('https://h/' + 'p'.repeat(8300) + ' ' + 'a'.repeat(16384 - 8311 - 1 - 20) + ' ' + seed + ' ' + 'b'.repeat(100))
+            for (let i = 0; i + 10 <= seed.length; i++)
+                expect(result).not.toContain(seed.substring(i, i + 10))
+        })
+
+        test('a text above 8,192 that its 16,384 window does not cut keeps a word starting with S at its end', () => {
+            const result = redactString('https://h/' + 'p'.repeat(8300) + ' end of text SOS')
+            expect(result).toContain('end of text SOS')
+        })
+
+        test('a text shorter than its window that ends in a word starting with S is unchanged', () => {
+            expect(redactString('see SAFE')).toBe('see SAFE')
+        })
+
+        test('an unterminated private key header at the end of a short string is redacted to the end', () => {
+            const result = redactString('failed: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA')
+            expect(result).toBe('failed: [redacted]')
+        })
     })
 
     test('leaves a clock-like string alone', () => {
