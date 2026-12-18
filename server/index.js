@@ -19,13 +19,15 @@ const sessionRoutes = require('./routes/session-routes')
 
 /**
  * Logs a failed request at the level its cause deserves: a refused credential at warn, because a stream of them
- * needs an operator's attention; a node that refused, timed out or is gone at warn, because it is the node's
+ * needs an operator's attention (a 503 for an unknown log token is one too, logged the same rate-limited way, so the
+ * pushes promtail repeats on every node after a restart do not flood the log); a node that refused, timed out or is
+ * gone at warn, because it is the node's
  * condition rather than the orchestrator's; any other 4xx at debug; everything else at error
  * @param {object} req - request
  * @param {Error} err - error the request failed with
  */
 function logRequestError(req, err) {
-    if (err.code === 401 || err.code === 403)
+    if (err.code === 401 || err.code === 403 || err.isCredentialRefusal)
         logAuthFailure(req, err)
     else if (err.code >= 400 && err.code < 500) //routine: an unknown node, malformed input; no stack worth keeping
         logger.debug(`${req.method} ${req.originalUrl} -> ${err.code}: ${err.message}`)

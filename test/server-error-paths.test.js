@@ -28,7 +28,8 @@ jest.mock('../domain/container', () => ({
             return mockConnection.node
         }
     },
-    appConfig: {whitelist: ['*'], monitoringKey: 'GMONITOR'}
+    appConfig: {whitelist: ['*'], monitoringKey: 'GMONITOR', lokiUrl: 'http://127.0.0.1:9', lokiPushAuth: 'required'},
+    logTokenProvider: {verify: () => null}
 }))
 jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn(), warn: jest.fn(), trace: jest.fn()}))
 
@@ -374,6 +375,20 @@ describe('http error paths', () => {
             expect(logger.warn).toHaveBeenCalledTimes(1)
             expect(getWindowCount()).toBe(1)
         })
+    })
+
+    test('a push with an unknown token answers 503 and is logged at warn through the refusal log, never at error', async () => {
+        const push = () => request(port, 'POST', '/loki-proxy/loki/api/v1/push', {authorization: `Bearer ${'0'.repeat(64)}`})
+        const res = await push()
+
+        expect(res.status).toBe(503)
+        expect(logger.error).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledTimes(1)
+        expect(logger.warn.mock.calls[0][0]).toMatch(/^Refused POST \S*\/loki\/api\/v1\/push -> 503: Service unavailable\. Log token is not known$/)
+        //a retrying shipper on every node: one line a minute, not one per push
+        await push()
+        await push()
+        expect(logger.warn).toHaveBeenCalledTimes(1)
     })
 
     test('an unexpected failure answers a generic 500 and is logged once at error level', async () => {

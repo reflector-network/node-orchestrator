@@ -296,6 +296,7 @@ describe('which routes take a session', () => {
     test('/loki-proxy push refuses a session and does not reach Loki', async () => {
         received.length = 0
         const answer = await call('POST', '/loki-proxy/loki/api/v1/push', bearer(await login()), {streams: []})
-        expect([answer.status, answer.body, received]).toEqual([401, {error: 'Unauthorized. Invalid log token'}, []])
+        //a session token has the form of a log token, so it is answered as an unknown one: 503, and Loki never sees it
+        expect([answer.status, answer.body, received]).toEqual([503, {error: 'Service unavailable. Log token is not known'}, []])
     })
 })
