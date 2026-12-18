@@ -144,11 +144,39 @@ describe('/loki-proxy', () => {
         expect(received).toEqual([{method: 'POST', url: '/loki/api/v1/push'}])
     })
 
-    test('refuses a push carrying an unknown token when lokiPushAuth is required', async () => {
+    test('answers 503 to a push carrying an unknown token, so the shipper retries', async () => {
         container.appConfig.lokiPushAuth = 'required'
         const res = await request(app, 'POST', '/loki-proxy/loki/api/v1/push', {authorization: `Bearer ${'0'.repeat(64)}`})
+        expect(res.status).toBe(503)
+        expect(received).toEqual([])
+    })
+
+    test('answers 503 to a push carrying an expired superseded token', async () => {
+        const {supersededTokenTtl} = require('../domain/log-token-provider')
+        const first = container.logTokenProvider.issue(keypair.publicKey())
+        container.logTokenProvider.issue(keypair.publicKey())
+        const later = Date.now() + supersededTokenTtl + 1000
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(later)
+        try {
+            const res = await request(app, 'POST', '/loki-proxy/loki/api/v1/push', {authorization: `Bearer ${first}`})
+            expect(res.status).toBe(503)
+            expect(received).toEqual([])
+        } finally {
+            clock.mockRestore()
+        }
+    })
+
+    test.each(['abc', 'A'.repeat(64), 'Z'.repeat(64), '0'.repeat(63)])('answers 401 to a push carrying the malformed token %s', async token => {
+        const res = await request(app, 'POST', '/loki-proxy/loki/api/v1/push', {authorization: `Bearer ${token}`})
         expect(res.status).toBe(401)
         expect(received).toEqual([])
+    })
+
+    test('proxies a push carrying an unknown token while lokiPushAuth is optional', async () => {
+        container.appConfig.lokiPushAuth = 'optional'
+        const res = await request(app, 'POST', '/loki-proxy/loki/api/v1/push', {authorization: `Bearer ${'0'.repeat(64)}`})
+        expect(res.status).toBe(200)
+        expect(received).toEqual([{method: 'POST', url: '/loki/api/v1/push'}])
     })
 
     test('a token never grants read access', async () => {

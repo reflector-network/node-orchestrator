@@ -43,10 +43,10 @@ function getRoute(req) {
 }
 
 /**
- * Log a request refused with 401 or 403 at warn: method, route, status, the refusal and the claimed key. The header's
+ * Log a request refused with 401 or 403, or a log push refused with 503 for an unknown token, at warn: method, route, status, the refusal and the claimed key. The header's
  * signature and nonce stay out of the line, and so does the query
  * @param {object} req - request
- * @param {Error} err - the refusal, an HttpError with code 401 or 403
+ * @param {Error} err - the refusal, an HttpError with code 401 or 403, or the 503 for an unknown log token
  */
 function logAuthFailure(req, err) {
     const route = getRoute(req)

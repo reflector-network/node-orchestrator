@@ -81,7 +81,7 @@ session; they take what they took before.
 | `GET /statistics/data-fetch` | session | the last hour of data fetches per source and node: last, median and slowest duration, failed and late counts, and for `exchanges` each node's gateway numbers (with `signedOnly`, when the node reports it) |
 | `GET /metrics` | session | stored gateway metrics; `page`, `limit` (1-100, default 10), `sortOrder` (`asc` or `desc`, default `desc`) |
 | `GET /logs` | signed | log file names of the caller's node |
-| `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, which holds its 2 MiB rotated logs whole with room for JSON escaping; of a larger file it sends only the newest whole lines and sets `truncated`. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
+| `GET /logs/:logname` | signed | one log file, answered as JSON `{logFile, truncated}`. The node sends up to 3 MiB in one WebSocket frame, with room for JSON escaping: its 2 MiB `error.log` and `metrics.log` files whole, and of a larger file, such as its 20 MB `combined.log` files, only the newest whole lines, with `truncated` set. A node of release 0.13 sends 768 KiB, and one before it the whole file without the flag. Node frames are capped at 4 MiB: a larger answer closes the node's connection (1009) and the request answers 502; the node reconnects |
 | `GET /settings/node`, `POST /settings/node` | session | the caller's notification addresses; the body is `{emails}` and nothing else |
 | `GET /gateways`, `POST /gateways` | signed | relayed to the caller's own node; the `POST` body holds `urls`, an optional `challenge` and an optional boolean `signedOnly` (400 for any other type; it tells the node to send its gateways only signed requests and encrypted webhook batches), nothing else; the orchestrator relays the signed list as sent and never adds, changes or defaults `signedOnly` |
 | `POST /validate-gateways` | session | body `{urls, validationKey, signingKey}` (a body without `signingKey` is refused with 400 `signingKey is required. Load the current admin dashboard to check gateways.` before any gateway is asked) and an optional `adding: true` for gateways that are about to be added, which is refused (400) while the caller's node reports a version below 0.14.0 (a node that never reported one is not refused); at most 10 URLs |
@@ -256,8 +256,9 @@ address it is logged under. When `trustedProxies` is empty, `x-forwarded-for` is
 
 - `home/app.config.json` holds the OneSignal REST key, and any provider key embedded in an RPC or Horizon URL. `/home`
   is gitignored. Rotate those credentials if the directory was ever copied or shared.
-- Requests refused with 401 or 403 are logged at warn with the method, the route, the reason and the public key the
-  `authorization` header claims, when that is a well-formed key; the signature, the nonce and the query are left out.
+- Requests refused with 401 or 403, and log pushes refused with 503 for an unknown token, are logged at warn with the
+  method, the route, the reason and the public key the `authorization` header claims, when that is a well-formed key;
+  the signature, the nonce and the query are left out.
   One line per minute is written for each claimed node key, or for each route when the claimed key is not a node, and
   the next line says how many were held back. A request that matched no route pattern is logged and keyed under a
   fixed label, `/loki-proxy` when its URL is under that mount and `unmatched` otherwise. Every refusal removes the
@@ -306,5 +307,8 @@ address it is logged under. When `trustedProxies` is empty, `x-forwarded-for` is
   configured order, primary first, is tried again.
 - Log pushes to `/loki-proxy/loki/api/v1/push` carry a bearer token the orchestrator issues to each node over its
   verified WebSocket connection; a superseded token stays valid for 1 hour, and a node's tokens are revoked when it
-  leaves the cluster. Every other `/loki-proxy` request must be signed and is limited to read-only `GET` query
+  leaves the cluster. The tokens are kept in memory, so after a restart a node's token is unknown until the node
+  reconnects and gets a new one: a push with a token of the right form (64 lower-case hex characters) that is not known
+  is answered 503, which the node's promtail retries, so the lines wait instead of being dropped. A push with no token
+  or a malformed one is answered 401. Every other `/loki-proxy` request must be signed and is limited to read-only `GET` query
   endpoints.
