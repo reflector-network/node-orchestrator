@@ -21,7 +21,8 @@ class IncomingChannel extends IncomingChannelBase {
         this.isNode = isNode
     }
 
-    authPayload = constants.payloadPrefix + uuidv4()
+    //the challenge for a node connection; the answer is checked over exactly this text
+    authPayload = constants.orchestratorChallengePrefix + uuidv4()
 
     type = ChannelTypes.INCOMING
 }

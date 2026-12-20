@@ -10,6 +10,7 @@
  * @typedef {import('./statistics/statistics-manager')} StatisticsManager
  * @typedef {import('./statistics/tx-statistics-manager')} TxStatisticsManager
  * @typedef {import('./log-token-provider').LogTokenProvider} LogTokenProvider
+ * @typedef {import('./session-provider').SessionProvider} SessionProvider
  */
 
 const packageInfo = require('../package.json')
@@ -75,6 +76,11 @@ class Container {
      * @type {LogTokenProvider}
      */
     logTokenProvider
+
+    /**
+     * @type {SessionProvider}
+     */
+    sessionProvider
 
     /**
      * @type {string}

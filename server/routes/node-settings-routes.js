@@ -1,14 +1,15 @@
 const container = require('../../domain/container')
+const AuthMode = require('../auth-mode')
 const {registerRoute} = require('../route')
 const MessageTypes = require('../ws/handlers/message-types')
 const {badRequest} = require('../errors')
 const {getConnectedNode} = require('./node-relay')
-const {checkGatewayUrls, validateGatewaysBody, validateGateways} = require('./gateway-validation')
+const {checkGatewayUrls, checkNodeVersionForAdding, validateGatewaysBody, validateGateways, totalValidationBudget} = require('./gateway-validation')
 
-//a POST /validate-gateways body is {urls, validationKey}: it must not pass the POST /gateways shape check, because
+//a POST /validate-gateways body is {urls, validationKey, signingKey}: it must not pass the POST /gateways shape check, because
 //the forwarded message would then clear the node's challenge with `challenge: undefined`. The check only holds because
 //validationKey is required there - an optional field would simply be absent from the captured body
-const gatewaysBodyFields = new Set(['urls', 'challenge'])
+const gatewaysBodyFields = new Set(['urls', 'challenge', 'signedOnly'])
 //a signed body is valid on any POST route, so every route that persists or forwards one states the keys it accepts
 const nodeSettingsBodyFields = new Set(['emails'])
 
@@ -21,6 +22,7 @@ function settingsRoutes(app) {
      *     tags:
      *       - Settings
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     responses:
      *       200:
@@ -30,7 +32,7 @@ function settingsRoutes(app) {
      *             schema:
      *               $ref: '#/components/schemas/NodeSettings'
      */
-    registerRoute(app, 'settings/node', {}, (req) => {
+    registerRoute(app, 'settings/node', {authMode: AuthMode.session}, (req) => {
         const settings = container.nodeSettingsManager.get(req.pubkey)
         return settings
     })
@@ -49,6 +51,7 @@ function settingsRoutes(app) {
      *           schema:
      *             $ref: '#/components/schemas/NodeSettings'
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     responses:
      *       200:
@@ -59,7 +62,7 @@ function settingsRoutes(app) {
      *               $ref: '#/components/schemas/OkResult'
      *
      */
-    registerRoute(app, 'settings/node', {method: 'post'}, async (req) => {
+    registerRoute(app, 'settings/node', {method: 'post', authMode: AuthMode.session}, async (req) => {
         const {emails} = req.body || {}
         if (!Array.isArray(emails) || emails.some(email => typeof email !== 'string'))
             throw badRequest('emails must be an array of strings')
@@ -106,6 +109,24 @@ function settingsRoutes(app) {
      *     summary: Post current node gateways
      *     tags:
      *       - Settings
+     *     requestBody:
+     *       required: true
+     *       content:
+     *         application/json:
+     *           schema:
+     *             type: object
+     *             required:
+     *               - urls
+     *             properties:
+     *               urls:
+     *                 type: array
+     *                 items:
+     *                   type: string
+     *               challenge:
+     *                 type: string
+     *               signedOnly:
+     *                 type: boolean
+     *                 description: When true, the node sends its gateways only signed and encrypted data
      *     security:
      *       - ed25519Auth: []
      *     responses:
@@ -118,11 +139,14 @@ function settingsRoutes(app) {
      *
      */
     registerRoute(app, 'gateways', {method: 'post'}, async (req) => {
-        const {urls, challenge} = req.body
+        const {urls, challenge, signedOnly} = req.body
         if (!Array.isArray(urls) || urls.some(url => typeof url !== 'string'))
             throw badRequest('urls must be an array of strings')
         if (challenge !== undefined && typeof challenge !== 'string')
             throw badRequest('challenge must be a string')
+        //the node reads the flag from the signed list and refuses a non-boolean (null too); it is relayed as sent, never added
+        if (signedOnly !== undefined && typeof signedOnly !== 'boolean')
+            throw badRequest('signedOnly must be a boolean')
         if (Object.keys(req.body).some(key => !gatewaysBodyFields.has(key)))
             throw badRequest('unexpected body field')
         //the node refuses a list that breaks its gateway rules and then sends nothing at all rather than go direct, so
@@ -143,6 +167,7 @@ function settingsRoutes(app) {
      *     tags:
      *       - Settings
      *     security:
+     *       - sessionAuth: []
      *       - ed25519Auth: []
      *     requestBody:
      *       content:
@@ -156,7 +181,14 @@ function settingsRoutes(app) {
      *                   type: string
      *               validationKey:
      *                 type: string
-     *             required: [urls, validationKey]
+     *                 description: Key 1. Sent in the x-gateway-validation header, and with signingKey only to a gateway that refused a signed probe; never when adding
+     *               signingKey:
+     *                 type: string
+     *                 description: Key 2, at most 256 characters. The probes are signed with it first, and it is never sent. A body without it is refused with 400 before any gateway is asked
+     *               adding:
+     *                 type: boolean
+     *                 description: The gateways are about to be added. Only a gateway that takes the signed probes passes, and key 1 is never sent. Refused with 400 while the caller's node reports a version below 0.14.0
+     *             required: [urls, validationKey, signingKey]
      *     responses:
      *       200:
      *         description: Ok
@@ -166,9 +198,11 @@ function settingsRoutes(app) {
      *               $ref: '#/components/schemas/OkResult'
      *
      */
-    registerRoute(app, 'validate-gateways', {method: 'post'}, (req) => {
-        const {urls, validationKey} = validateGatewaysBody(req.body)
-        return validateGateways(urls, validationKey)
+    registerRoute(app, 'validate-gateways', {method: 'post', authMode: AuthMode.session}, (req) => {
+        const {urls, validationKey, signingKey, adding} = validateGatewaysBody(req.body)
+        if (adding)
+            checkNodeVersionForAdding(container.statisticsManager.getLastNodeVersion(req.pubkey))
+        return validateGateways(urls, {validationKey, signingKey}, totalValidationBudget, adding)
     })
 }
 

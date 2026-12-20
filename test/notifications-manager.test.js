@@ -141,6 +141,52 @@ describe('NotificationsManager flush', () => {
         await manager.flush()
         expect(manager._size()).toBe(0)
     })
+
+    test('an approved update that is not applied is mailed to everyone once it has stood for half an hour, then every six hours at most', async () => {
+        const minute = 60_000
+        const key = 'cluster:CLUSTER_UPDATE_ISSUE'
+        const event = {category: 'cluster', type: 'CLUSTER_UPDATE_ISSUE', message: 'not applied', recipient: {kind: 'all'}, dedupKey: key}
+        manager.report({...event, firstSeenAt: Date.now() - 29 * minute})
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).not.toHaveBeenCalled()
+
+        manager._peek(key).firstSeenAt = Date.now() - 30 * minute
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(1)
+        expect(manager._peek(key).throttleMs).toBe(6 * 60 * minute)
+    })
+
+    test('a config that waits for its operator is mailed like a wrong config: after six minutes, then every six hours at most', async () => {
+        const minute = 60_000
+        const key = 'node:GA:CONFIG_NOT_APPROVED'
+        const recipient = {kind: 'pubkey', pubkey: 'GA'}
+        const event = {category: 'node', scope: 'GA', type: 'CONFIG_NOT_APPROVED', message: 'approve', recipient, dedupKey: key}
+        manager.report({...event, firstSeenAt: Date.now() - 5 * minute})
+        await manager.flush()
+        expect(container.emailProvider.sendToPubkey).not.toHaveBeenCalled()
+
+        manager._peek(key).firstSeenAt = Date.now() - 7 * minute
+        await manager.flush()
+        expect(container.emailProvider.sendToPubkey).toHaveBeenCalledTimes(1)
+        expect(manager._peek(key).throttleMs).toBe(6 * 60 * minute)
+    })
+
+    test.each(['DATA_FETCH_SLOW', 'DATA_FETCH_FAILED', 'DATA_SOURCE_SLOW', 'DATA_SOURCE_FAILING'])('%s is mailed once it has stood for an hour, and at most once a day', async type => {
+        const hour = 60 * 60 * 1000
+        const key = 'cluster:' + type
+        manager.report({category: 'cluster', type, message: 'm', recipient: {kind: 'all'}, firstSeenAt: Date.now() - hour + 5000, dedupKey: key})
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).not.toHaveBeenCalled()
+        manager._peek(key).firstSeenAt = Date.now() - hour
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(1)
+        manager._peek(key).notificationTimestamp = Date.now() - 24 * hour + 5000
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(1)
+        manager._peek(key).notificationTimestamp = Date.now() - 24 * hour - 1
+        await manager.flush()
+        expect(container.emailProvider.sendToAll).toHaveBeenCalledTimes(2)
+    })
 })
 
 function hoursToMs(h) {

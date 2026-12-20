@@ -7,13 +7,7 @@ const {ValidationError} = require('@reflector/reflector-shared')
 const ChannelTypes = require('../server/ws/channel-types')
 const container = require('./container')
 
-//Anonymous clients are capped by client address (the socket peer, or the address a trusted proxy forwards, see
-//server/ws/connection-handler.js) and in total.
-const maxConnectionsPerAddress = 5
-
-const maxAnonymousConnections = 100
-
-//Node connections are capped per pubkey instead, never per address: behind a TLS-terminating proxy every node shares
+//Node connections are capped per pubkey, never per address: behind a TLS-terminating proxy every node shares
 //the proxy's address, and a per-address cap refused every node past the fifth. handleConnection admits a pubkey only
 //when it is a registered node, and registered nodes are a small bounded set, so this bounds node connections without
 //any address. Validated and pending connections are counted separately, so a handshake nobody has answered can never
@@ -33,7 +27,7 @@ const maxValidatedPerPubkey = 2
 const maxPendingPerPubkey = 2
 
 /**
- * Registered connections: handshake completed, or anonymous
+ * Registered connections: handshake completed
  * @type {Map<string, IncomingChannelBase>}
  */
 const connections = new Map()
@@ -61,7 +55,7 @@ const supersededConnections = new WeakSet()
  * @returns {IncomingChannelBase[]} node connections claiming the pubkey, oldest first
  */
 function byPubkey(source, pubkey) {
-    return [...source].filter(connection => !connection.isAnonymous && connection.pubkey === pubkey)
+    return [...source].filter(connection => connection.pubkey === pubkey)
 }
 
 /**
@@ -80,28 +74,12 @@ class ConnectionManager {
      * @param {IncomingChannelBase} connection - connection to track
      */
     track(connection) {
-        if (connection.isAnonymous) {
-            if (this.countByAddress(connection.remoteAddress) >= maxConnectionsPerAddress)
-                throw new ValidationError('Too many connections from address')
-            if (this.all(ChannelTypes.ANON).length >= maxAnonymousConnections)
-                throw new ValidationError('Too many anonymous connections')
-        } else {
-            if (this.countValidatedByPubkey(connection.pubkey) >= maxValidatedPerPubkey)
-                throw new ValidationError('Too many connections for pubkey')
-            const pending = byPubkey(pendingConnections.values(), connection.pubkey)
-            for (const oldest of pending.slice(0, pending.length - maxPendingPerPubkey + 1))
-                supersede(oldest)
-        }
+        if (this.countValidatedByPubkey(connection.pubkey) >= maxValidatedPerPubkey)
+            throw new ValidationError('Too many connections for pubkey')
+        const pending = byPubkey(pendingConnections.values(), connection.pubkey)
+        for (const oldest of pending.slice(0, pending.length - maxPendingPerPubkey + 1))
+            supersede(oldest)
         pendingConnections.set(connection.id, connection)
-    }
-
-    /**
-     * @param {string} remoteAddress - client address
-     * @returns {number} tracked plus registered anonymous connections from that address
-     */
-    countByAddress(remoteAddress) {
-        return this.__count([pendingConnections, connections],
-            connection => connection.isAnonymous && connection.remoteAddress === remoteAddress)
     }
 
     /**
@@ -109,7 +87,7 @@ class ConnectionManager {
      * @returns {number} registered connections for that pubkey, whose handshake passed
      */
     countValidatedByPubkey(pubkey) {
-        return this.__count([connections], connection => !connection.isAnonymous && connection.pubkey === pubkey)
+        return this.__count([connections], connection => connection.pubkey === pubkey)
     }
 
     /**
@@ -117,7 +95,7 @@ class ConnectionManager {
      * @returns {number} connections claiming that pubkey whose handshake is still in progress
      */
     countPendingByPubkey(pubkey) {
-        return this.__count([pendingConnections], connection => !connection.isAnonymous && connection.pubkey === pubkey)
+        return this.__count([pendingConnections], connection => connection.pubkey === pubkey)
     }
 
     /**

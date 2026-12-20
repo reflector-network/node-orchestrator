@@ -1,6 +1,6 @@
 {
   "name": "@reflector/node-orchestrator",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "Orchestrator service for Reflector cluster nodes",
   "author": "team@stellar.expert",
   "license": "MIT",
@@ -19,10 +19,9 @@
     "url": "git@github.com:reflector-network/node-orchestrator.git"
   },
   "dependencies": {
-    "@reflector/reflector-shared": "github:reflector-network/reflector-shared#v7.2.0",
-    "@stellar-expert/tx-meta-effects-parser": "^8.3.3",
+    "@reflector/reflector-shared": "github:reflector-network/reflector-shared#v7.3.0",
     "@stellar/stellar-sdk": "17.4.0",
-    "axios": "1.15.0",
+    "axios": "1.22.0",
     "body-parser": "^1.20.2",
     "cors": "^2.8.5",
     "express": "^4.18.2",
@@ -32,8 +31,8 @@
     "rotating-file-stream": "3.2.6",
     "swagger-jsdoc": "^6.2.8",
     "swagger-ui-express": "^5.0.0",
-    "uuid": "11.1.0",
-    "ws": "8.21.3"
+    "uuid": "11.1.1",
+    "ws": "8.23.2"
   },
   "devDependencies": {
     "@stellar-expert/eslint-config-js": "github:stellar-expert/eslint-config-js",

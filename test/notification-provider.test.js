@@ -1,9 +1,15 @@
 /*eslint-disable no-undef */
 jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn(), warn: jest.fn()}))
 
+const {Keypair} = require('@stellar/stellar-sdk')
+const logger = require('../logger')
 const container = require('../domain/container')
 const notificationProvider = require('../domain/notification-provider')
+const ChannelBase = require('../server/ws/channel-base')
+const IncomingChannel = require('../server/ws/incoming-channel')
 const ChannelTypes = require('../server/ws/channel-types')
+const MessageTypes = require('../server/ws/handlers/message-types')
+const {makeFakeSocket} = require('./helpers/fake-socket')
 
 function makeChannel(isReady) {
     return {isReady, send: jest.fn((message) => Promise.resolve(message))}
@@ -49,5 +55,59 @@ describe('notificationProvider', () => {
         expect(channel.send).toHaveBeenCalledTimes(1)
         expect(channel.send.mock.calls[0][0]).toEqual(message)
         expect(channel.send.mock.calls[0][0]).not.toBe(message)
+    })
+})
+
+describe('notificationProvider and the send limit', () => {
+    let channels
+
+    beforeEach(() => {
+        jest.useFakeTimers()
+        channels = []
+        logger.error.mockClear()
+    })
+
+    afterEach(() => {
+        for (const channel of channels)
+            channel.close(1000, 'test', true)
+        jest.clearAllTimers()
+        jest.useRealTimers()
+    })
+
+    /**
+     * @param {number} bufferedAmount - bytes the socket holds unsent
+     * @returns {IncomingChannel} a validated node channel
+     */
+    function openChannel(bufferedAmount) {
+        const ws = makeFakeSocket()
+        ws.bufferedAmount = bufferedAmount
+        const channel = new IncomingChannel(ws, Keypair.random().publicKey(), true)
+        channel.validated()
+        channels.push(channel)
+        return channel
+    }
+
+    test('a broadcast skips a socket over the limit and still reaches the others', async () => {
+        const behind = openChannel(ChannelBase.maxUnsentBytes + 1)
+        const reading = openChannel(0)
+        container.connectionManager = {all: jest.fn(() => [behind, reading]), remove: jest.fn()}
+
+        const done = notificationProvider.notify({type: MessageTypes.CONFIG, data: {}}, ChannelTypes.INCOMING)
+        expect(behind.__ws.send).not.toHaveBeenCalled()
+        expect(reading.__ws.send).toHaveBeenCalledTimes(1)
+        const {requestId} = JSON.parse(reading.__ws.send.mock.calls[0][0])
+        reading.__ws.__emit('message', JSON.stringify({type: MessageTypes.OK, responseId: requestId}))
+
+        await expect(done).resolves.toBeUndefined()
+    })
+
+    test('notifyNode logs a message skipped for the limit and does not throw', async () => {
+        const behind = openChannel(ChannelBase.maxUnsentBytes + 1)
+        container.connectionManager = {getNodeConnection: jest.fn(() => behind), remove: jest.fn()}
+
+        await expect(notificationProvider.notifyNode({type: MessageTypes.CONFIG, data: {}}, behind.pubkey)).resolves.toBeUndefined()
+
+        expect(behind.__ws.send).not.toHaveBeenCalled()
+        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('Too much unsent data'))
     })
 })

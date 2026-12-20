@@ -88,6 +88,7 @@ async function getLatestLedgerSequence(urls) {
  */
 async function getSubscriptionEvents(contractId, lastProcessedLedger, urls) {
     const limit = 100
+    const maxEventPages = 50
     const filters = [{type: 'contract', contractIds: [contractId]}]
     const lastLedger = await getLatestLedgerSequence(urls)
     const startLedger = lastProcessedLedger ? lastProcessedLedger : lastLedger - 180 //180 is 15 minutes in ledgers
@@ -122,18 +123,30 @@ async function getSubscriptionEvents(contractId, lastProcessedLedger, urls) {
         }
     }
     let events = []
-    let hasMore = true
     let latestLedger = null
-    let pagingToken = null
-    while (hasMore) {
-        const eventsResponse = pagingToken ? await loadEvents(startLedger, pagingToken) : await loadFirstPage()
-        if (eventsResponse.events.length < limit)
-            hasMore = false
+    let cursor = null
+    for (let page = 1; page <= maxEventPages; page++) {
+        const eventsResponse = cursor ? await loadEvents(startLedger, cursor) : await loadFirstPage()
         latestLedger = eventsResponse.latestLedger
         if (eventsResponse.events.length === 0)
             break
         events = events.concat(eventsResponse.events)
-        pagingToken = eventsResponse.events[eventsResponse.events.length - 1].pagingToken
+        //a short page is the last one: nothing waits after it, and the answer's latest ledger is the next start
+        if (eventsResponse.events.length < limit)
+            break
+        //a full page that cannot be followed - the answer has no cursor, or the cursor that was sent, and asking again
+        //would return the same page - may leave events after it: the next read starts at the last event read
+        if (!eventsResponse.cursor || eventsResponse.cursor === cursor) {
+            latestLedger = events[events.length - 1].ledger
+            break
+        }
+        if (page === maxEventPages) {
+            logger.warn(`Subscription events read stopped at the page cap; the next read continues from the last event read (contract ${contractId})`)
+            //the caller stores this ledger; the events of that ledger that were not read come with the next read
+            latestLedger = events[events.length - 1].ledger
+            break
+        }
+        cursor = eventsResponse.cursor
     }
     return {events, lastLedger: latestLedger}
 }

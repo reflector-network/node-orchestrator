@@ -89,10 +89,11 @@ function post(server, path, body) {
     })
 }
 
-//each route with the body it needs besides the urls
+//each route with the body it needs besides the urls. The validation body carries both keys, as the dashboard sends
+//them: without the signing key every gateway that answers has taken the key in a header and is reported outdated
 const routes = [
     ['/gateways', urls => ({urls, challenge: 'c1'})],
-    ['/validate-gateways', urls => ({urls, validationKey: 'k1'})]
+    ['/validate-gateways', urls => ({urls, validationKey: 'k1', signingKey: 'k2'})]
 ]
 
 const queryRule = 'must not contain a query string or a fragment'
@@ -228,5 +229,15 @@ describe('POST /gateways and /validate-gateways refuse the gateway urls a node r
 
         expect(res.status).toBe(200)
         expect(sent[0].data.data.urls).toEqual(['https://Gateway.Example.com/'])
+    })
+
+    test('POST /validate-gateways refuses a body without signingKey before any probe', async () => {
+        const url = 'http://93.184.216.1:8080'
+        const res = await post(app, '/validate-gateways', {urls: [url], validationKey: 'k1'})
+
+        expect(res.status).toBe(400)
+        expect(JSON.parse(res.body).error).toBe('Bad request. signingKey is required. Load the current admin dashboard to check gateways.')
+        expect(safeGetJson).not.toHaveBeenCalled()
+        expect(res.body).not.toContain('k1')
     })
 })

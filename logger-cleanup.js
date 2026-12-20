@@ -11,8 +11,14 @@ const maxEntries = 50
 //scheme, host and port only: rpc and data providers put api keys in the path (https://provider/<key>) as often as in
 //the query, so no part of the path is safe to keep. reflector-node src/utils/log-redaction.js cuts
 //urls the same way
+//an unterminated key: from its header to the end of the text
+const rsaKeyTailPattern = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*$/
+//a seed that the end of a window cuts in two
+const seedTailPattern = /\bS[A-Z2-7]{0,55}$/
 const seedPattern = /\bS[A-Z2-7]{55}\b/g
-const rsaKeyPattern = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g
+const rsaKeyPattern = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,8192}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g
+//a string is cut to this length before any pattern runs, so no pattern works on unbounded text
+const maxRedactedLength = 8192
 const credentialsPattern = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+/gi
 const apiKeyQueryPattern = /([?&](?:api[-_]?key|apikey|access[-_]?key|access[-_]?token|auth[-_]?token|token|secret|key)=)[^&\s"']+/gi
 //an http or websocket url: scheme, optional userinfo, the host and port, then whatever follows up to a blank or a quote.
@@ -36,11 +42,37 @@ function maskIpv6(address) {
  * @returns {string}
  */
 function redactString(value) {
-    return value
+    if (value.length <= maxRedactedLength)
+        return redactText(value)
+    //redact twice the length first, so a secret across the cut point is whole when it is redacted; a seed that the
+    //window's own end cuts in two is dropped only when the window really cuts the text
+    const window = value.substring(0, maxRedactedLength * 2)
+    const redacted = redactText(value.length > window.length ? dropTrailingSeed(window) : window).substring(0, maxRedactedLength)
+    return redactKeyTail(redacted) + ' [cut]'
+}
+
+/**
+ * @param {string} value - text
+ * @returns {string} the text with a private key that has a header and no end marker redacted to the end
+ */
+function redactKeyTail(value) {
+    return value.replace(rsaKeyTailPattern, '[redacted]')
+}
+
+/**
+ * @param {string} window - the first part of a longer text
+ * @returns {string} the window without a seed that its end cuts in two (the part before the cut is replaced by a mark)
+ */
+function dropTrailingSeed(window) {
+    return window.replace(seedTailPattern, '[redacted]')
+}
+
+function redactText(value) {
+    return redactKeyTail(value
         .replaceAll(basePath, './')
-        .replace(urlPattern, '$1$2')
-        .replace(rsaKeyPattern, '[redacted]')
+        .replace(rsaKeyPattern, '[redacted]'))
         .replace(seedPattern, '[redacted]')
+        .replace(urlPattern, '$1$2')
         .replace(credentialsPattern, '[redacted]')
         .replace(apiKeyQueryPattern, '$1[redacted]')
         .replace(ipv4Pattern, '$1.***.***.$4')
@@ -147,4 +179,4 @@ function msgSerializer(msg) {
     return typeof cleaned === 'string' ? cleaned : {msg: cleaned}
 }
 
-module.exports = {redactString, safeUrl, cleanup, filterError, errorSerializer, msgSerializer}
+module.exports = {redactString, redactKeyTail, dropTrailingSeed, safeUrl, cleanup, filterError, errorSerializer, msgSerializer}

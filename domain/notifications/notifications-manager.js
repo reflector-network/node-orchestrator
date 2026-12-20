@@ -1,5 +1,6 @@
 /*eslint-disable class-methods-use-this */
 const logger = require('../../logger')
+const {limits} = require('../statistics/data-fetch')
 const container = require('../container')
 
 function hoursToMs(hours) {
@@ -15,12 +16,17 @@ function escapeHtml(s) {
 const throttleHoursByType = {
     NODE_UNAVAILABLE: 6,
     NO_MAJORITY: 6,
+    CONFIG_NOT_APPROVED: 6,
     WRONG_CONFIG: 6,
     WRONG_PENDING_CONFIG: 6,
     CONNECTION_ISSUES: 24,
     TIME_SHIFT: 24,
     PRICE_UPDATE_ISSUE: 1,
     CLUSTER_UPDATE_ISSUE: 6,
+    DATA_FETCH_SLOW: limits.mailEveryHours,
+    DATA_FETCH_FAILED: limits.mailEveryHours,
+    DATA_SOURCE_SLOW: limits.mailEveryHours,
+    DATA_SOURCE_FAILING: limits.mailEveryHours,
     PRICE_SPIKE: 24 * 365,
     DAO_BALLOT_CREATED: 24 * 365,
     DAO_VOTE: 24 * 365
@@ -29,8 +35,16 @@ const throttleHoursByType = {
 const minAgeMsByType = {
     NODE_UNAVAILABLE: hoursToMs(1),
     NO_MAJORITY: hoursToMs(0.1),
+    //an approved update is tried every 2 minutes from its switch time, or from the moment it can be applied early; one
+    //that changes the code of several contracts takes a round for each of them
+    CLUSTER_UPDATE_ISSUE: hoursToMs(0.5),
+    CONFIG_NOT_APPROVED: hoursToMs(0.1),
     WRONG_CONFIG: hoursToMs(0.1),
-    WRONG_PENDING_CONFIG: hoursToMs(0.1)
+    WRONG_PENDING_CONFIG: hoursToMs(0.1),
+    DATA_FETCH_SLOW: hoursToMs(limits.mailAfterHours),
+    DATA_FETCH_FAILED: hoursToMs(limits.mailAfterHours),
+    DATA_SOURCE_SLOW: hoursToMs(limits.mailAfterHours),
+    DATA_SOURCE_FAILING: hoursToMs(limits.mailAfterHours)
 }
 
 //how long an item is kept after its last send, or while it has never been sent

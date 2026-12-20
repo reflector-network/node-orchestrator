@@ -16,7 +16,7 @@ const baseUpdateFee = 10_000_000
  * @param {number} timestamp - current timestamp in milliseconds
  * @param {number} syncTimestamp - sync timestamp in milliseconds
  * @param {number} [iteration] - iteration number, used to increase fee and maxTime
- * @returns {Promise<{hash: string, maxTime: number, hasMoreTxns: boolean}>}
+ * @returns {Promise<{hash: string, maxTime: number, hasMoreTxns: boolean, isRestore: boolean}>}
  */
 async function getUpdateTxHash(currentConfig, newConfig, accountSequence, timestamp, syncTimestamp, iteration = 0) {
 
@@ -42,7 +42,8 @@ async function getUpdateTxHash(currentConfig, newConfig, accountSequence, timest
     return {
         hash: tx.hashHex,
         maxTime,
-        hasMoreTxns: !!tx.hasMoreTxns //if there are more txns to be processed
+        hasMoreTxns: !!tx.hasMoreTxns, //if there are more txns to be processed
+        isRestore: !!tx.transaction?.isRestore //a footprint restore: the update's own call is derived at the next tick
     }
 }
 

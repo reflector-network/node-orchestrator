@@ -6,10 +6,14 @@ const container = require('../domain/container')
 //without letting its sender fill the log
 const windowMs = 60 * 1000
 
+const lokiProxyMount = '/loki-proxy'
+
 /**
- * Open windows by key: the registered node key a request claimed, otherwise its method and route. A claim for a key
- * outside the node list falls back to the route, so a client cannot open a window per request by varying the key, and
- * the map stays bounded by the node count plus the route count
+ * Open windows by key: the registered node key a request claimed, otherwise its method and route label. A claim for a
+ * key outside the node list falls back to the route label, so a client cannot open a window per request by varying the
+ * key. A request that matched no route pattern is keyed under a fixed label ('/loki-proxy' for the proxy mount, else
+ * 'unmatched'). Every refusal also removes the windows that are a minute old or older, so the map holds only the keys
+ * of the last minute; a window that is removed with held-back refusals writes them in one line first
  * @type {Map<string, {startedAt: number, suppressed: number}>}
  */
 const windows = new Map()
@@ -26,17 +30,23 @@ function getClaimedPubkey(req) {
 
 /**
  * @param {object} req - request
- * @returns {string} the matched route pattern, or the mount path for a router mounted with app.use
+ * @returns {string} the matched route pattern; for a request that matched none, a fixed label: the proxy mount when the
+ * original URL falls under it, else 'unmatched'
  */
 function getRoute(req) {
-    return ((req.baseUrl || '') + (req.route ? req.route.path : '')) || req.path
+    if (req.route)
+        return (req.baseUrl || '') + req.route.path
+    const url = String(req.originalUrl || '')
+    if (url === lokiProxyMount || url.startsWith(lokiProxyMount + '/') || url.startsWith(lokiProxyMount + '?'))
+        return lokiProxyMount
+    return 'unmatched'
 }
 
 /**
- * Log a request refused with 401 or 403 at warn: method, route, status, the refusal and the claimed key. The header's
+ * Log a request refused with 401 or 403, or a log push refused with 503 for an unknown token, at warn: method, route, status, the refusal and the claimed key. The header's
  * signature and nonce stay out of the line, and so does the query
  * @param {object} req - request
- * @param {Error} err - the refusal, an HttpError with code 401 or 403
+ * @param {Error} err - the refusal, an HttpError with code 401 or 403, or the 503 for an unknown log token
  */
 function logAuthFailure(req, err) {
     const route = getRoute(req)
@@ -44,7 +54,17 @@ function logAuthFailure(req, err) {
     const isNodeKey = !!pubkey && container.configManager.hasNode(pubkey)
     const key = isNodeKey ? pubkey : `${req.method} ${route}`
     const now = Date.now()
+    //read this key's window first: its held-back count goes into the next line even when the window is old
     const window = windows.get(key)
+    for (const [oldKey, old] of windows) {
+        if (now - old.startedAt < windowMs)
+            continue
+        windows.delete(oldKey)
+        //the count of another key's window would be lost with the window; this key's own count is in its next line.
+        //The key is a fixed label or a registered node key
+        if (old.suppressed > 0 && oldKey !== key)
+            logger.warn(`Refused ${oldKey}: ${old.suppressed} more in the last minute`)
+    }
     if (window && now - window.startedAt < windowMs) {
         window.suppressed++
         return
@@ -65,4 +85,18 @@ function resetAuthFailureLog() {
     windows.clear()
 }
 
-module.exports = {logAuthFailure, resetAuthFailureLog}
+/**
+ * @returns {string[]} the keys of the open windows, for tests
+ */
+function getWindowKeys() {
+    return [...windows.keys()]
+}
+
+/**
+ * @returns {number} the number of open windows, for tests
+ */
+function getWindowCount() {
+    return windows.size
+}
+
+module.exports = {logAuthFailure, resetAuthFailureLog, getWindowKeys, getWindowCount}

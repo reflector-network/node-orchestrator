@@ -52,6 +52,18 @@ describe('checkUpdateBuilds', () => {
         ])
     })
 
+    test('a derived footprint restore is reported as a restore, any other transaction is not', async () => {
+        const sync = 1_800_000_000_000
+        const restoreTx = {hashHex: 'r1', hasMoreTxns: false, transaction: {toXdr: () => '', sequence: '124', isRestore: true}}
+        const callTx = {hashHex: 'c1', hasMoreTxns: false, transaction: {toXdr: () => '', sequence: '124'}}
+        const restore = load({build: () => Promise.resolve(restoreTx)})
+        expect(await restore.provider.getUpdateTxHash(currentConfig, newConfig, '123', sync, sync, 0))
+            .toMatchObject({hash: 'r1', hasMoreTxns: false, isRestore: true})
+        const call = load({build: () => Promise.resolve(callTx)})
+        expect(await call.provider.getUpdateTxHash(currentConfig, newConfig, '123', sync, sync, 0))
+            .toMatchObject({hash: 'c1', hasMoreTxns: false, isRestore: false})
+    })
+
     test('builds the update from the system account\'s current sequence at the given switch time', async () => {
         const {provider, buildUpdateTransaction, getAccountSequence} = load({
             build: () => Promise.resolve({hashHex: 'ab', hasMoreTxns: false, transaction: {toXdr: () => '', sequence: '124'}})

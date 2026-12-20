@@ -4,8 +4,22 @@ const logger = require('../../logger')
 const container = require('../../domain/container')
 const {isDebugging} = require('../../domain/utils')
 const MessageTypes = require('./handlers/message-types')
+const {cutPeerText} = require('../errors')
 
 class ChannelBase {
+
+    /**
+     * Most bytes a socket may hold unsent before a message to it is skipped: about 16 times the largest message, a
+     * CONFIG of about 64 KB. A peer that reads keeps far below it
+     * @type {number}
+     */
+    static maxUnsentBytes = 1024 * 1024
+
+    /**
+     * How long a socket may stay above maxUnsentBytes before it is closed, in ms
+     * @type {number}
+     */
+    static overLimitCloseAfter = 60000
 
     /**
      * @param {WebSocket.WebSocket} ws - ws instance
@@ -41,6 +55,12 @@ class ChannelBase {
      */
     authPayload = null
 
+    /**
+     * When the socket was first found holding more than maxUnsentBytes unsent (ms); null while it is under the limit
+     * @type {number|null}
+     */
+    __overLimitSince = null
+
     get isOpen() {
         return this.__ws?.readyState === WebSocket.OPEN
     }
@@ -61,6 +81,8 @@ class ChannelBase {
     }
 
     /**
+     * Sends a request, a broadcast or a reply. A socket that holds more than maxUnsentBytes unsent gets nothing: the
+     * message is skipped and the promise rejects with an error whose `overLimit` is true
      * @param {any} message - message to send
      * @param {number} [timeout] - response deadline in ms; defaults to 5 s (1 h when debugging)
      * @returns {Promise<any>}
@@ -85,14 +107,18 @@ class ChannelBase {
             }
             try {
                 if (!this.__ws || this.__ws.readyState !== WebSocket.OPEN) {
-                    const pending = this.__requests[message.requestId]
-                    if (pending && !message.responseId) { //nothing was sent, so nothing will answer
-                        clearTimeout(pending.responseTimeout)
-                        delete this.__requests[message.requestId]
-                    }
+                    this.__forgetRequest(message)
                     const error = new Error(`Connection is not open. ${this.__getConnectionInfo()}`)
                     error.notConnected = true
                     reject(error)
+                    return
+                }
+                if (this.__isOverLimit()) {
+                    this.__forgetRequest(message)
+                    const error = new Error(`Too much unsent data (${this.__ws.bufferedAmount} bytes): message ${message.type} not sent. ${this.__getConnectionInfo()}`)
+                    error.overLimit = true
+                    reject(error)
+                    this.__closeIfOverLimitTooLong()
                     return
                 }
                 this.__ws.send(JSON.stringify(message), (err) => {
@@ -107,6 +133,52 @@ class ChannelBase {
                 reject(err)
             }
         })
+    }
+
+    /**
+     * Drops the response deadline of a request that was not sent: nothing will answer it
+     * @param {any} message - the message that was not sent
+     * @private
+     */
+    __forgetRequest(message) {
+        const pending = this.__requests[message.requestId]
+        if (pending && !message.responseId) {
+            clearTimeout(pending.responseTimeout)
+            delete this.__requests[message.requestId]
+        }
+    }
+
+    /**
+     * Whether the socket holds more than maxUnsentBytes unsent. Keeps the time it was first found above the limit,
+     * and clears it once the socket is found under the limit again
+     * @returns {boolean}
+     * @protected
+     */
+    __isOverLimit() {
+        const unsent = this.__ws?.bufferedAmount || 0
+        if (unsent <= ChannelBase.maxUnsentBytes) {
+            this.__overLimitSince = null
+            return false
+        }
+        if (this.__overLimitSince === null) {
+            this.__overLimitSince = Date.now()
+            logger.warn(`${this.__getConnectionInfo()} holds ${unsent} bytes unsent; messages to it are skipped until it reads them`)
+        }
+        return true
+    }
+
+    /**
+     * Closes the socket once it has been above maxUnsentBytes for longer than overLimitCloseAfter
+     * @returns {boolean} whether the socket was closed
+     * @protected
+     */
+    __closeIfOverLimitTooLong() {
+        if (this.__overLimitSince === null || Date.now() - this.__overLimitSince <= ChannelBase.overLimitCloseAfter)
+            return false
+        logger.warn(`${this.__getConnectionInfo()} closed: more than ${ChannelBase.maxUnsentBytes} bytes unsent for over ${ChannelBase.overLimitCloseAfter} ms`)
+        this.__overLimitSince = null
+        this.close(1008, 'Too much unsent data', true)
+        return true
     }
 
     close(code, reason, terminate = true) {
@@ -200,11 +272,11 @@ class ChannelBase {
                     delete this.__requests[message.responseId]
                     clearTimeout(request.responseTimeout)
                     if (message.type === MessageTypes.ERROR) {
-                        const error = new Error(message.error)
+                        const error = new Error(cutPeerText(message.error))
                         error.isPeerError = true
                         request.reject(error)
                     } else if (result.type === MessageTypes.ERROR) { //the handler for the response frame threw
-                        const error = new Error(result.error)
+                        const error = new Error(cutPeerText(result.error))
                         error.isPeerError = true
                         request.reject(error)
                     } else

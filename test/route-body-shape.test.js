@@ -27,7 +27,9 @@ const nodeChannel = {
 }
 
 const updated = []
+const mockVersions = {}
 jest.mock('../domain/container', () => ({
+    statisticsManager: {getLastNodeVersion: pubkey => mockVersions[pubkey]},
     configManager: {hasNode: () => true},
     connectionManager: {getNodeConnection: () => nodeChannel},
     appConfig: {whitelist: ['*'], monitoringKey: 'GMONITOR'},
@@ -41,7 +43,6 @@ jest.mock('../domain/container', () => ({
 }))
 jest.mock('../logger', () => ({error: jest.fn(), info: jest.fn(), debug: jest.fn(), warn: jest.fn()}))
 
-const logRoutes = require('../server/routes/log-routes')
 const settingsRoutes = require('../server/routes/node-settings-routes')
 
 const keypair = Keypair.random()
@@ -62,7 +63,6 @@ function startApp() {
     return new Promise(resolve => {
         const app = express()
         app.use(express.json())
-        logRoutes(app)
         settingsRoutes(app)
         //eslint-disable-next-line no-unused-vars
         app.use((err, req, res, next) => res.status(err.code || 500).json({error: err.message}))
@@ -70,11 +70,10 @@ function startApp() {
     })
 }
 
-function post(server, path, body) {
+function post(server, path, body, routeBinding = path.substring(1) + '?' + new URLSearchParams(sortObjectKeys({nonce})).toString()) {
     return new Promise((resolve, reject) => {
         const payload = JSON.stringify(body)
         //a POST signature covers the route binding as well as the body, so that it cannot be retargeted
-        const routeBinding = path.substring(1) + '?' + new URLSearchParams(sortObjectKeys({nonce})).toString()
         const headers = {
             authorization: authHeader(sortObjectKeys({...body, nonce, path: routeBinding})),
             'content-type': 'application/json',
@@ -133,20 +132,81 @@ describe('forwarding routes check their body shape', () => {
         })
     })
 
-    test('POST /logs/trace refuses a body carrying anything besides the trace flag', async () => {
-        const res = await post(app, '/logs/trace', {isTraceEnabled: true, urls: ['http://gateway.example.com']})
+    test('POST /gateways relays a signedOnly flag inside the signed payload', async () => {
+        for (const signedOnly of [true, false]) {
+            sent.length = 0
+            nonce += 1
+            const res = await post(app, '/gateways', {urls: ['https://gateway.example.com'], challenge: 'c1', signedOnly})
+
+            expect(res.status).toBe(200)
+            expect(sent).toHaveLength(1)
+            expect(sent[0].data.data).toEqual({
+                urls: ['https://gateway.example.com'],
+                challenge: 'c1',
+                signedOnly,
+                nonce,
+                path: `gateways?nonce=${nonce}`
+            })
+        }
+    })
+
+    test('POST /gateways adds no signedOnly when the body has none', async () => {
+        const res = await post(app, '/gateways', {urls: ['https://gateway.example.com']})
+
+        expect(res.status).toBe(200)
+        expect(Object.keys(sent[0].data.data)).not.toContain('signedOnly')
+    })
+
+    test('POST /gateways refuses a signedOnly that is not a boolean', async () => {
+        for (const signedOnly of ['yes', 1, 0, null, [], {}]) {
+            nonce += 1
+            const res = await post(app, '/gateways', {urls: ['https://gateway.example.com'], signedOnly})
+
+            expect(res.status).toBe(400)
+            expect(JSON.parse(res.body).error).toContain('signedOnly must be a boolean')
+        }
+        expect(sent).toEqual([])
+    })
+
+    test('a validate-gateways body with signedOnly is still not accepted as a gateway update', async () => {
+        const res = await post(app, '/gateways', {urls: ['http://gateway.example.com'], validationKey: 'k1', signingKey: 'k2', signedOnly: true})
 
         expect(res.status).toBe(400)
         expect(JSON.parse(res.body).error).toContain('unexpected body field')
         expect(sent).toEqual([])
     })
 
-    test('POST /logs/trace still forwards the trace flag on its own', async () => {
-        const res = await post(app, '/logs/trace', {isTraceEnabled: true})
+    test('a POST signature covers the query: the same body is refused under another query and passes under its own', async () => {
+        const body = {urls: ['https://gateway.example.com'], challenge: 'c1'}
+        const signedFor = 'gateways?' + new URLSearchParams(sortObjectKeys({node: 'GTARGET', nonce})).toString()
 
-        expect(res.status).toBe(200)
-        expect(sent).toHaveLength(1)
-        expect(sent[0].data.isTraceEnabled).toBe(true)
+        expect((await post(app, '/gateways?node=GOTHER', body, signedFor)).status).toBe(401)
+        expect(sent).toEqual([])
+
+        expect((await post(app, '/gateways?node=GTARGET', body, signedFor)).status).toBe(200)
+        expect(sent[0].data.data.path).toBe(`gateways?node=GTARGET&nonce=${nonce}`)
+    })
+
+    test('POST /validate-gateways with adding refuses a node below 0.14.0 before any probe is sent', async () => {
+        const dns = require('dns')
+        const lookup = jest.spyOn(dns, 'lookup')
+        const httpRequest = jest.spyOn(http, 'request')
+        const httpsRequest = jest.spyOn(require('https'), 'request')
+        mockVersions[keypair.publicKey()] = '0.13.2'
+        try {
+            const res = await post(app, '/validate-gateways', {urls: ['http://gateway.example.com'], validationKey: 'k1', signingKey: 'k2', adding: true})
+
+            expect(res.status).toBe(400)
+            expect(JSON.parse(res.body).error).toContain('the node reports 0.13.2')
+            expect(res.body).not.toContain('gateway.example.com')
+            expect(lookup).not.toHaveBeenCalled()
+            expect(httpsRequest).not.toHaveBeenCalled()
+            //the one http request is the test's own, to the app under test
+            expect(httpRequest).toHaveBeenCalledTimes(1)
+        } finally {
+            delete mockVersions[keypair.publicKey()]
+            jest.restoreAllMocks()
+        }
     })
 
     test('POST /validate-gateways refuses a body without the validation key', async () => {

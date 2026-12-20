@@ -1,5 +1,5 @@
 /*eslint-disable guard-for-in */
-const {hasMajority, ContractTypes} = require('@reflector/reflector-shared')
+const {hasMajority, ContractTypes, areAllSignaturesPresent} = require('@reflector/reflector-shared')
 const {BSON} = require('mongoose').mongo
 const logger = require('../../logger')
 const MessageTypes = require('../../server/ws/handlers/message-types')
@@ -7,16 +7,22 @@ const MetricsModel = require('../../persistence-layer/models/metrics-model')
 const container = require('../container')
 const ConfigStatus = require('../config-status')
 const {parseBoundedInt} = require('../utils')
+const {
+    fetchIssueTypes, normalizeDataFetch, DataFetchHistory, evaluateDataFetch, fetchIssueMails, fetchIssueLines,
+    buildDataFetchTable
+} = require('./data-fetch')
 
 const issueTypes = {
     CONNECTION_ISSUES: 'CONNECTION_ISSUES',
     TIME_SHIFT: 'TIME_SHIFT',
     NODE_UNAVAILABLE: 'NODE_UNAVAILABLE',
+    CONFIG_NOT_APPROVED: 'CONFIG_NOT_APPROVED',
     WRONG_CONFIG: 'WRONG_CONFIG',
     WRONG_PENDING_CONFIG: 'WRONG_PENDING_CONFIG',
     PRICE_UPDATE_ISSUE: 'PRICE_UPDATE_ISSUE',
     CLUSTER_UPDATE_ISSUE: 'CLUSTER_UPDATE_ISSUE',
-    NO_MAJORITY: 'NO_MAJORITY'
+    NO_MAJORITY: 'NO_MAJORITY',
+    ...fetchIssueTypes
 }
 
 const maxConnectionIssues = 50
@@ -26,8 +32,10 @@ const maxMetricsPageSize = 100
 const txHashPattern = /^[0-9a-f]{64}$/
 //a node's clock may drift this far from ours before TIME_SHIFT is raised
 const maxClockDrift = 5000
-//Nodes before v0.12.0-rc10 send gatewaysMetrics as {info, metrics: [<gateway /metrics body> | 'n/a']}, and later nodes
-//send none. The deepest branch of a gateway body is dataStreams.<host>.urls.<url>.statusCodes, 8 levels of nesting in
+//Nodes before v0.12.0-rc10 send gatewaysMetrics as {info, metrics: [<gateway /metrics body> | 'n/a']}; nodes from 0.12 send
+//none. normalizeNodeStatistics drops the field for every node, so no node's metrics reach the store step below, and a
+//round in which a node answers stores a document without metrics. The bounds below stay for that step.
+//The deepest branch of a gateway body is dataStreams.<host>.urls.<url>.statusCodes, 8 levels of nesting in
 //all. Twice that leaves room for a gateway that nests further and stays far below the 178 levels MongoDB stores under
 //data.<pubkey> of the metrics document.
 const maxGatewaysMetricsDepth = 16
@@ -37,28 +45,96 @@ const maxGatewaysMetricsDepth = 16
 //window, so this still holds some 4,000 of them.
 const maxGatewaysMetricsSize = 512 * 1024
 
+const maxTextLength = 64
+const contractNumberFields = {
+    [ContractTypes.ORACLE]: ['lastOracleTimestamp'],
+    [ContractTypes.ORACLE_BEAM]: ['lastOracleTimestamp'],
+    [ContractTypes.SUBSCRIPTIONS]: ['lastSubscriptionId', 'triggerTimestamp'],
+    [ContractTypes.DAO]: ['lastBallotId', 'lastUnlock']
+}
+
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
 /**
- * Validate and sanitise one node's statistics response. Everything below comes from a peer, so a response that is not
- * shaped as expected drops that node from the round instead of throwing inside the shared loop.
+ * @param {any} value - a field of a node's answer
+ * @returns {number|null} the value when it is a non-negative safe integer, else null
+ */
+function countOrNull(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+/**
+ * @param {any} value - a field of a node's answer
+ * @returns {string|null} the value when it is a string of at most maxTextLength characters, else null
+ */
+function shortTextOrNull(value) {
+    return typeof value === 'string' && value.length <= maxTextLength ? value : null
+}
+
+/**
+ * @param {any} value - a config hash a node reports
+ * @returns {string|null} the value when it is a config hash (64 lowercase hex characters), else null
+ */
+function configHashOrNull(value) {
+    return typeof value === 'string' && txHashPattern.test(value) ? value : null
+}
+
+/**
+ * Keep the fields a node reports for the contracts of the current config, each with its type and bound.
+ * @param {any} raw - a node's contractStatistics or oracleStatistics
+ * @param {Map<string, string>} contracts - contract id to type, from the current config
+ * @param {boolean} withOracleId - add oracleId to each entry, as the legacy copy has it
+ * @returns {object|null} the entries by contract id; null when the node sent no object, so the reader can fall back to the
+ * other field
+ */
+function normalizeContractStatistics(raw, contracts, withOracleId) {
+    if (!isPlainObject(raw))
+        return null
+    const entries = []
+    for (const [contractId, entry] of Object.entries(raw)) {
+        if (!contracts.has(contractId) || !isPlainObject(entry))
+            continue
+        const type = contracts.get(contractId)
+        const item = {
+            contractId,
+            type,
+            isInitialized: typeof entry.isInitialized === 'boolean' ? entry.isInitialized : null,
+            lastProcessedTimestamp: countOrNull(entry.lastProcessedTimestamp),
+            totalProcessed: countOrNull(entry.totalProcessed),
+            submittedTransactions: countOrNull(entry.submittedTransactions)
+        }
+        for (const field of contractNumberFields[type] || [])
+            item[field] = countOrNull(entry[field])
+        if (type === ContractTypes.SUBSCRIPTIONS)
+            item.syncDataHash = shortTextOrNull(entry.syncDataHash)
+        if (withOracleId)
+            item.oracleId = contractId
+        entries.push([contractId, item])
+    }
+    //fromEntries defines each key as an own property, where assigning a peer's "__proto__" key would run the prototype
+    //setter instead of storing the entry
+    return Object.fromEntries(entries)
+}
+
+/**
+ * Build one node's statistics record from the fields the node reports, each with a type and a bound. Everything below
+ * comes from a peer, so a response that is not shaped as expected drops that node from the round instead of throwing
+ * inside the shared loop, and any field not named here is dropped.
  * @param {any} statistics - raw response from the node
+ * @param {{nodeKeys: Set<string>, contracts: Map<string, string>}} current - node keys and contracts (id to type) of the current config
  * @returns {object|null} sanitised statistics, or null when the response is unusable
  */
-function normalizeNodeStatistics(statistics) {
-    if (!statistics || typeof statistics !== 'object' || Array.isArray(statistics))
+function normalizeNodeStatistics(statistics, {nodeKeys, contracts}) {
+    if (!isPlainObject(statistics))
         return null
-    if (typeof statistics.currentTime !== 'number' || !Number.isFinite(statistics.currentTime))
+    if (countOrNull(statistics.currentTime) === null)
         return null
-    const oracleEntries = []
-    const rawOracleStatistics = statistics.oracleStatistics
-    if (rawOracleStatistics !== undefined) {
-        if (!rawOracleStatistics || typeof rawOracleStatistics !== 'object' || Array.isArray(rawOracleStatistics))
-            return null
-        for (const [oracleId, entry] of Object.entries(rawOracleStatistics)) {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry))
-                return null
-            oracleEntries.push([oracleId, {...entry, oracleId}])
-        }
-    }
+    //null when the node sent no list, so the dashboard shows n/a and not an empty list
+    const connectedNodes = Array.isArray(statistics.connectedNodes)
+        ? [...new Set(statistics.connectedNodes.filter(key => typeof key === 'string' && nodeKeys.has(key)))]
+        : null
     const connectionIssues = Array.isArray(statistics.connectionIssues)
         ? statistics.connectionIssues
             .filter(issue => typeof issue === 'string')
@@ -67,26 +143,32 @@ function normalizeNodeStatistics(statistics) {
         : []
     const processedEntries = []
     const rawProcessedHashes = statistics.processedHashes
-    if (rawProcessedHashes && typeof rawProcessedHashes === 'object' && !Array.isArray(rawProcessedHashes)) {
+    if (isPlainObject(rawProcessedHashes)) {
         for (const [contractId, hashes] of Object.entries(rawProcessedHashes)) {
-            if (!Array.isArray(hashes))
+            if (!contracts.has(contractId) || !Array.isArray(hashes))
                 continue
             const valid = hashes.filter(hash => typeof hash === 'string' && txHashPattern.test(hash)).slice(0, maxProcessedHashes)
             if (valid.length > 0)
                 processedEntries.push([contractId, valid])
         }
     }
-    //fromEntries defines each key as an own property, where assigning a peer's "__proto__" key would run the prototype
-    //setter instead of storing the entry
     return {
-        ...statistics,
-        oracleStatistics: Object.fromEntries(oracleEntries),
+        startTime: countOrNull(statistics.startTime),
+        uptime: countOrNull(statistics.uptime),
+        currentTime: statistics.currentTime,
+        lastProcessedTimestamp: countOrNull(statistics.lastProcessedTimestamp),
+        totalProcessed: countOrNull(statistics.totalProcessed),
+        submittedTransactions: countOrNull(statistics.submittedTransactions),
+        connectedNodes,
+        contractStatistics: normalizeContractStatistics(statistics.contractStatistics, contracts, false),
+        oracleStatistics: normalizeContractStatistics(statistics.oracleStatistics, contracts, true),
         connectionIssues,
         processedHashes: Object.fromEntries(processedEntries),
-        currentConfigHash: typeof statistics.currentConfigHash === 'string' ? statistics.currentConfigHash : null,
-        pendingConfigHash: typeof statistics.pendingConfigHash === 'string' ? statistics.pendingConfigHash : null,
-        version: typeof statistics.version === 'string' ? statistics.version : null,
-        timeshift: 0
+        currentConfigHash: configHashOrNull(statistics.currentConfigHash),
+        pendingConfigHash: configHashOrNull(statistics.pendingConfigHash),
+        version: shortTextOrNull(statistics.version),
+        timeshift: 0,
+        dataFetch: normalizeDataFetch(statistics.dataFetch)
     }
 }
 
@@ -147,6 +229,60 @@ function oracleIssueDedupKey(oracleId, type) {
     return 'oracle:' + oracleId + ':' + type
 }
 
+/**
+ * @param {object} entry - a config as getCurrentConfigs() returns it, with the envelope's signatures in entry.config
+ * @param {string} pubkey - the node's key
+ * @returns {boolean} true when the node's operator signed the config and did not reject it
+ */
+function isApprovedBy(entry, pubkey) {
+    return (entry.config?.signatures || []).some(signature => signature.pubkey === pubkey && signature.rejected !== true)
+}
+
+/**
+ * @param {any} timestamp - time in milliseconds
+ * @returns {string} the time in UTC to the minute, or the value as it is when it is no time: this runs inside the
+ * shared statistics round, which a date that cannot be printed must not end
+ */
+function formatUtcMinute(timestamp) {
+    const date = new Date(Number(timestamp))
+    if (Number.isNaN(date.getTime()))
+        return String(timestamp)
+    return date.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+}
+
+/**
+ * Whether the cluster already tries an update before its switch time: the update allows early submission, the minimum
+ * date its operators signed has come and every node that stays in the cluster has signed. It is the rule
+ * processPendingConfig and the nodes' ClusterRunner apply on their tick; the clock stands in for the tick here, so this
+ * can be true one tick before the first round
+ * @param {object} update - the pending update as getCurrentConfigs() returns it
+ * @param {object} [current] - the current config in the same form
+ * @param {number} now - milliseconds
+ * @returns {boolean}
+ */
+function isTriedEarly(update, current, now) {
+    if (!update.allowEarlySubmission || !current)
+        return false
+    const {minDate, nodes} = update.config
+    if (minDate && now < minDate)
+        return false
+    return areAllSignaturesPresent(Object.keys(current.config.nodes || {}), Object.keys(nodes || {}), update.signatures || [])
+}
+
+/**
+ * @param {object} update - the pending update as getCurrentConfigs() returns it
+ * @param {boolean} early - true while the switch time is still ahead and the update is tried early
+ * @returns {string} the text of the issue an approved update raises while the cluster tries it and it is not applied
+ */
+function getUpdateNotAppliedMessage(update, early) {
+    const scheduled = formatUtcMinute(update.timestamp)
+    return (early
+        ? `The update scheduled for ${scheduled} allows early submission and has every signature it needs, and it is still not applied. `
+        : `The approved update scheduled for ${scheduled} is still not applied. `)
+        + `The cluster tries it again every 2 minutes until it expires at ${formatUtcMinute(update.expirationDate)}. `
+        + 'Check that the nodes of the operators who approved it are online: a node takes part only with its operator\'s approval.'
+}
+
 function collectIssues(nodeStatistics, configData) {
     const now = Date.now()
     const nodeIssues = {}
@@ -165,14 +301,19 @@ function collectIssues(nodeStatistics, configData) {
             perNode[issueTypes.TIME_SHIFT] = new IssueRecord(issueTypes.TIME_SHIFT, `${stats.timeshift}ms timeshift detected. Please, check time on your machine, or the internet connection.`, now)
         }
         if (configData.currentConfig && configData.currentConfig.hash !== stats.currentConfigHash) {
-            perNode[issueTypes.WRONG_CONFIG] = new IssueRecord(issueTypes.WRONG_CONFIG, 'Node has wrong config. Please, check that you\'ve signed the current config, or restart the node server', now)
+            if (isApprovedBy(configData.currentConfig, pubkey)) {
+                perNode[issueTypes.WRONG_CONFIG] = new IssueRecord(issueTypes.WRONG_CONFIG, 'Node does not run the current config although you approved it. Check the node log: it says why the node refused the config.', now)
+            } else {
+                perNode[issueTypes.CONFIG_NOT_APPROVED] = new IssueRecord(issueTypes.CONFIG_NOT_APPROVED, 'Node does not run the current config. Approve the current config in the dashboard; the node takes it only with your approval.', now)
+            }
         }
         if (configData.pendingConfig
-            && configData.pendingConfig.status === ConfigStatus.PENDING
-            && configData.pendingConfig.hash !== stats.pendingConfigHash) {
-            perNode[issueTypes.WRONG_PENDING_CONFIG] = new IssueRecord(issueTypes.WRONG_PENDING_CONFIG, 'Node has wrong pending config. Please, restart the node server for sync.', now)
+            && configData.pendingConfig.config?.status === ConfigStatus.PENDING
+            && configData.pendingConfig.hash !== stats.pendingConfigHash
+            && isApprovedBy(configData.pendingConfig, pubkey)) {
+            perNode[issueTypes.WRONG_PENDING_CONFIG] = new IssueRecord(issueTypes.WRONG_PENDING_CONFIG, 'Node does not hold the pending update although you approved it. Check the node log: it says why the node did not schedule the update.', now)
         }
-        for (const {lastOracleTimestamp, oracleId} of Object.values(stats.oracleStatistics)) {
+        for (const {lastOracleTimestamp, oracleId} of Object.values(stats.oracleStatistics || {})) {
             if (!isPlausibleOracleTimestamp(lastOracleTimestamp, now))
                 continue
             if (!oracleReports.has(oracleId))
@@ -205,8 +346,20 @@ function collectIssues(nodeStatistics, configData) {
     }
 
     const clusterIssues = {}
-    if (configData.pendingConfig && now - configData.pendingConfig.timestamp > 1000 * 60 * 10) {
-        clusterIssues[issueTypes.CLUSTER_UPDATE_ISSUE] = new IssueRecord(issueTypes.CLUSTER_UPDATE_ISSUE, 'Cluster update issue.', now)
+    //An approved update is applied in the round of its switch time, or in an earlier one when it is tried early. Still
+    //pending once the cluster tries it, it has not landed; the issue stands from then on and is mailed only after it
+    //has stood for a while (notifications-manager), which gives an update of several transactions its rounds. A
+    //proposal in voting is not tried
+    const update = configData.pendingConfig?.config
+    if (update?.status === ConfigStatus.PENDING) {
+        const late = now > update.timestamp
+        if (late || isTriedEarly(update, configData.currentConfig?.config, now)) {
+            clusterIssues[issueTypes.CLUSTER_UPDATE_ISSUE] = new IssueRecord(
+                issueTypes.CLUSTER_UPDATE_ISSUE,
+                getUpdateNotAppliedMessage(update, !late),
+                now
+            )
+        }
     }
     return {nodeIssues, clusterIssues, oracleIssues}
 }
@@ -220,7 +373,43 @@ class StatisticsManager {
     __previousDedupKeys = new Set()
     __statistics = {}
     __gatewaysMetrics = {}
+    //the last hour of the nodes' fetch records, kept in memory only
+    __dataFetch = new DataFetchHistory()
+    //what the last round that judged it made of it: the table, the issue lines of the open statistics and the issue
+    //records
+    __dataFetchTable = {timestamp: 0, sections: []}
+    __fetchIssueLines = {nodes: {}, cluster: []}
+    __fetchIssueRecords = {nodes: {}, cluster: {}}
     __issues = {nodeIssues: {}, clusterIssues: {}, oracleIssues: {}}
+    //pubkey -> the last version the node's statistics carried, kept in memory only and across rounds the node misses
+    __lastNodeVersions = new Map()
+    //pubkey -> the config hash of the node's last valid statistics and when they arrived, in memory only and kept across
+    //rounds the node misses
+    __configHashReports = new Map()
+
+    /**
+     * @param {string} pubkey - node public key
+     * @return {string|undefined} the last version the node reported, undefined when it never reported one
+     */
+    getLastNodeVersion(pubkey) {
+        return this.__lastNodeVersions.get(pubkey)
+    }
+
+    /**
+     * @return {Map<string, {currentConfigHash: string|null, receivedAt: number}>} the config hash each node reported in
+     * its last valid statistics, with the time they arrived
+     */
+    getConfigHashReports() {
+        return this.__configHashReports
+    }
+
+    /**
+     * The hour table of the data fetches, with the gateway numbers: served to cluster operators only
+     * @return {{timestamp: number, sections: object[]}}
+     */
+    getDataFetch() {
+        return this.__dataFetchTable
+    }
 
     getStatistics() {
         const currentConfig = container.configManager.currentConfig
@@ -249,6 +438,11 @@ class StatisticsManager {
         for (const pubkey in this.__issues.nodeIssues) {
             for (const type in this.__issues.nodeIssues[pubkey]) {
                 const item = this.__issues.nodeIssues[pubkey][type]
+                //A failed fetch issue the cluster line covers is held: it is not reported, so its notification item is
+                //cleared as for a gone issue - dropped when never mailed, kept as a tombstone with its throttle when
+                //mailed. Its first-seen time stays in the record and goes out with the report once its own line stands
+                if (item.covered)
+                    continue
                 const key = nodeIssueDedupKey(pubkey, type)
                 currentKeys.add(key)
                 container.notificationsManager.report({
@@ -317,6 +511,12 @@ class StatisticsManager {
     async __requestStatistics() {
         try {
             const nodes = container.configManager.allNodePubkeys()
+            //read once: the same config serves the contract filter, contractsInfo and the issues of the round
+            const configData = container.configManager.getCurrentConfigs()
+            //a legacy price oracle is serialised without a type
+            const contractTypes = Object.entries(configData?.currentConfig?.config.config.contracts || {})
+                .map(([contractId, contract]) => [contractId, contract.type || ContractTypes.ORACLE])
+            const current = {nodeKeys: new Set(nodes), contracts: new Map(contractTypes)}
             const requests = []
             for (const pubkey of nodes) {
                 const channel = container.connectionManager.getNodeConnection(pubkey)
@@ -324,11 +524,15 @@ class StatisticsManager {
                     const result = {pubkey, statistics: null}
                     try {
                         if (channel && channel.isReady) {
-                            const statisticsData = normalizeNodeStatistics(await channel.send({type: MessageTypes.STATISTICS_REQUEST}))
+                            const statisticsData = normalizeNodeStatistics(await channel.send({type: MessageTypes.STATISTICS_REQUEST}), current)
                             if (!statisticsData) {
                                 logger.warn(`Node ${pubkey} returned a malformed statistics response`)
                             } else {
                                 statisticsData.timeshift = Date.now() - statisticsData.currentTime
+                                this.__configHashReports.set(pubkey, {
+                                    currentConfigHash: statisticsData.currentConfigHash,
+                                    receivedAt: Date.now()
+                                })
                                 result.statistics = statisticsData
                             }
                         }
@@ -342,6 +546,8 @@ class StatisticsManager {
             const nodeStatistics = {}
             //rebuilt every round, so metrics a node sent never outlive the round they arrived in
             const gatewaysMetrics = {}
+            //pubkey -> the node's validated fetch records, or null for a node without statistics
+            const dataFetch = {}
             const statisticsData = await Promise.allSettled(requests)
             for (const response of statisticsData) {
                 const {pubkey, statistics} = response.value
@@ -352,15 +558,27 @@ class StatisticsManager {
                     //every node that answered keeps its key, so a round still stores a document when no node sends metrics
                     gatewaysMetrics[pubkey] = storable ? statistics.gatewaysMetrics : undefined
                     statistics.gatewaysMetrics = undefined
+                    dataFetch[pubkey] = statistics.dataFetch
+                    statistics.dataFetch = undefined
+                } else {
+                    dataFetch[pubkey] = null
                 }
                 nodeStatistics[pubkey] = statistics
+                if (typeof statistics?.version === 'string')
+                    this.__lastNodeVersions.set(pubkey, statistics.version)
             }
             this.__gatewaysMetrics = gatewaysMetrics
 
             await this.__saveMetrics()
 
-            const configData = container.configManager.getCurrentConfigs()
             const issuesData = collectIssues(nodeStatistics, configData)
+            this.__judgeDataFetch(dataFetch, nodes)
+            for (const [pubkey, records] of Object.entries(this.__fetchIssueRecords.nodes)) {
+                //records kept from the round before may name a node that has left the config since
+                if (issuesData.nodeIssues[pubkey])
+                    Object.assign(issuesData.nodeIssues[pubkey], records)
+            }
+            Object.assign(issuesData.clusterIssues, this.__fetchIssueRecords.cluster)
 
             this.__statistics = {
                 nodeStatistics,
@@ -369,7 +587,8 @@ class StatisticsManager {
                 pendingConfigHash: configData?.pendingConfig?.hash,
                 contractsInfo: Object.fromEntries(
                     Object.entries(configData?.currentConfig?.config.config.contracts || {})
-                        .map(([contractId, contract]) => [contractId, {type: contract.type, timeframe: contract.timeframe}]))
+                        .map(([contractId, contract]) => [contractId, {type: contract.type || ContractTypes.ORACLE, timeframe: contract.timeframe}])),
+                fetchIssues: this.__fetchIssueLines
             }
             this.__processIssues(issuesData, nodes.length)
             this.__reportIssues()
@@ -387,12 +606,52 @@ class StatisticsManager {
         }
     }
 
+    /**
+     * Judge this round's fetch records. A round in which that throws keeps what the round before made of them, issue
+     * records included: a round without them would clear every standing fetch issue and start its mail clock again
+     * @param {Object<string, object|null>} dataFetch - pubkey to the node's validated fetch records, or null
+     * @param {string[]} pubkeys - the nodes of the config
+     */
+    __judgeDataFetch(dataFetch, pubkeys) {
+        try {
+            const now = Date.now()
+            this.__dataFetch.update(dataFetch, now)
+            const issues = evaluateDataFetch(this.__dataFetch, pubkeys, now)
+            const table = buildDataFetchTable(this.__dataFetch, pubkeys, issues, now)
+            const lines = fetchIssueLines(issues)
+            const mails = fetchIssueMails(issues, this.__dataFetch)
+            const records = {nodes: {}, cluster: {}}
+            for (const [pubkey, texts] of Object.entries(mails.nodes)) {
+                records.nodes[pubkey] = {}
+                for (const [type, text] of Object.entries(texts))
+                    records.nodes[pubkey][type] = new IssueRecord(type, text, now)
+            }
+            //held while the cluster line covers it, so that its first-seen time and mail throttle belong to the node
+            //being affected rather than to the form of the rule that shows it; __reportIssues does not report it
+            for (const [pubkey, texts] of Object.entries(mails.covered)) {
+                records.nodes[pubkey] = records.nodes[pubkey] || {}
+                for (const [type, text] of Object.entries(texts)) {
+                    records.nodes[pubkey][type] = new IssueRecord(type, text, now)
+                    records.nodes[pubkey][type].covered = true
+                }
+            }
+            for (const [type, text] of Object.entries(mails.cluster))
+                records.cluster[type] = new IssueRecord(type, text, now)
+            this.__dataFetchTable = table
+            this.__fetchIssueLines = lines
+            this.__fetchIssueRecords = records
+        } catch (e) {
+            logger.error(`Error judging the data fetch records, the last round's results are kept: ${e.message}`)
+        }
+    }
+
 
     __processIssues(newIssuesData, totalNodesCount) {
         function getUpdatedIssues(currentIssues, newIssues) {
             const updated = Object.keys(currentIssues).reduce((acc, key) => {
                 if (key in newIssues) {
-                    acc[key] = currentIssues[key]
+                    //a standing issue keeps the time it was first seen and takes the newest text
+                    acc[key] = {...newIssues[key], timestamp: currentIssues[key].timestamp}
                     delete newIssues[key]
                 }
                 return acc
@@ -447,4 +706,5 @@ class StatisticsManager {
 
 module.exports = StatisticsManager
 module.exports.normalizeNodeStatistics = normalizeNodeStatistics
+module.exports.collectIssues = collectIssues
 module.exports.isStorableGatewaysMetrics = isStorableGatewaysMetrics

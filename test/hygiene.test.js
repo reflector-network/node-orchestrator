@@ -110,6 +110,16 @@ describe('swagger specification matches the code', () => {
         expect(properties.filter(name => /[^\x20-\x7e]/.test(name))).toEqual([])
     })
 
+    test('nothing documents a trace setting: no route, and no flag in the log list or in the node statistics', () => {
+        expect(spec.paths['/logs/trace']).toBeUndefined()
+        expect(Object.keys(spec.paths['/logs'].get.responses[200].content['application/json'].schema.properties)).toEqual(['logFiles'])
+        expect(Object.keys(spec.components.schemas.NodeDetail.properties)).not.toContain('isTraceEnabled')
+    })
+
+    test('/session documents the Authorization: Bearer header', () => {
+        expect(spec.paths['/session'].post.description).toContain('Authorization: Bearer <token>')
+    })
+
     test('names the service and the real authorization header', () => {
         expect(spec.info.title).toBe('Reflector Node Orchestrator API')
         expect(spec.components.securitySchemes.ed25519Auth.description).toBe('Header must be `<pubkey>.<hexSignature>.<nonce>`, signed with the node key.')
@@ -122,6 +132,39 @@ describe('swagger specification matches the code', () => {
         expect(history.responses[200].content['application/json'].schema.items.$ref).toBe('#/components/schemas/ConfigEnvelope')
     })
 
+    test('POST /config documents the optional id of the config a request votes on, and its 400 answer', () => {
+        const post = spec.paths['/config'].post
+        expect(post.requestBody.content['application/json'].schema.$ref).toBe('#/components/schemas/ConfigEnvelope')
+        expect(spec.components.schemas.ConfigEnvelope.properties.id).toEqual(expect.objectContaining({type: 'string'}))
+        expect(spec.components.schemas.ConfigEnvelope.required).toBeUndefined()
+        expect(post.responses[400].content['application/json'].schema.$ref).toBe('#/components/schemas/ErrorResult')
+    })
+
+    test('the medians of the data fetch table are numbers, as an even count averages the two middle values', () => {
+        const section = spec.components.schemas.DataFetch.properties.sections.items.properties
+        expect(section.clusterMedian.type).toBe('number')
+        expect(section.rows.items.properties.median.type).toBe('number')
+        expect([section.rows.items.properties.last.type, section.rows.items.properties.slowest.type]).toEqual(['integer', 'integer'])
+    })
+
+    test('the routes that take a session list both schemes, the login the signature and the logout the session', () => {
+        const both = [{sessionAuth: []}, {ed25519Auth: []}]
+        const sessionRoutes = [['/config/history', 'get'], ['/config', 'post'], ['/statistics/data-fetch', 'get'], ['/metrics', 'get'],
+            ['/settings/node', 'get'], ['/settings/node', 'post'], ['/validate-gateways', 'post']]
+        for (const [path, method] of sessionRoutes)
+            expect([path, method, spec.paths[path][method].security]).toEqual([path, method, both])
+        expect(spec.paths['/session'].delete.security).toEqual([{sessionAuth: []}])
+        expect(spec.paths['/session'].post.security).toEqual([{ed25519Auth: []}])
+    })
+
+    test('the data fetch table is documented as a session or signed route, and the open statistics document the issue lines', () => {
+        const route = spec.paths['/statistics/data-fetch'].get
+        expect(route.security).toEqual([{sessionAuth: []}, {ed25519Auth: []}])
+        expect(route.responses[200].content['application/json'].schema.$ref).toBe('#/components/schemas/DataFetch')
+        expect(Object.keys(spec.components.schemas.DataFetch.properties)).toEqual(['timestamp', 'sections'])
+        expect(spec.components.schemas.Statistics.properties.fetchIssues).toBeDefined()
+    })
+
     test('the gateway validation route is documented under its own path', () => {
         expect(spec.paths['/validate-gateways'].post.summary).toBe('Validate gateways')
         expect(spec.paths['/gateways'].post.summary).toBe('Post current node gateways')
@@ -130,6 +173,14 @@ describe('swagger specification matches the code', () => {
     test('the log download route is documented under the path it is served on', () => {
         expect(spec.paths['/logs/{logname}']).toBeDefined()
         expect(spec.paths['/log/{logname}']).toBeUndefined()
+    })
+
+    test('the log download documents the answer a node gives: the file, and the flag of a file it cut', () => {
+        const {properties} = spec.paths['/logs/{logname}'].get.responses[200].content['application/json'].schema
+        expect(Object.keys(properties)).toEqual(['logFile', 'truncated'])
+        expect(properties.logFile.type).toBe('string')
+        expect(properties.truncated.type).toBe('boolean')
+        expect(properties.truncated.description).toMatch(/newest lines/)
     })
 
     test('subscription responses document lastCharge and the owner route returns a list of them', () => {

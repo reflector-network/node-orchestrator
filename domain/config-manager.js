@@ -9,7 +9,8 @@ const {
     UpdateType,
     areAllSignaturesPresent,
     ContractTypes,
-    simulationRejectedCode
+    simulationRejectedCode,
+    getMajority
 } = require('@reflector/reflector-shared')
 const {StrKey} = require('@stellar/stellar-sdk')
 const ConfigEnvelopeModel = require('../persistence-layer/models/contract-config')
@@ -19,6 +20,7 @@ const {serviceUnavailable} = require('../server/errors')
 const logger = require('../logger')
 const {getUpdateTx, getAccountSequence} = require('../utils/rpc-helper')
 const ConfigStatus = require('./config-status')
+const {findSignatureMismatch} = require('./stored-signature-check')
 const nonceProvider = require('./nonce-provider')
 const {computeUpdateStatus, stripRejectedSignatures, parseBoundedInt} = require('./utils')
 const notificationProvider = require('./notification-provider')
@@ -33,6 +35,23 @@ const {isUpdateTimeReached, syncTimeframe, endsBeforeExpiration} = require('@ref
  * @typedef {import('./types').ConfigEnvelopeDto} ConfigEnvelopeDto
  * @typedef {import('./types').SignatureDto} Signature
  */
+
+/**
+ * Names a stored config whose signatures no longer match it. The start goes on: nodes keep the config they run either way
+ * @param {ConfigItem} configItem - loaded config item
+ * @param {string[]|null} votingSet - node keys that must hold a majority of approvals, or null
+ */
+function reportSignatureMismatch(configItem, votingSet) {
+    const reason = findSignatureMismatch(configItem, votingSet)
+    if (reason)
+        logger.error({
+            msg: 'The stored config no longer matches its signatures',
+            id: configItem.id,
+            status: configItem.status,
+            hash: configItem.envelope.config.getHash(),
+            reason
+        })
+}
 
 const hourPeriod = 60 * 60 * 1000
 
@@ -122,6 +141,11 @@ class ConfigItem {
      */
     hasMoreTxns = false
 
+    /**
+     * @type {boolean}
+     */
+    confirmedByNodeReports = false
+
     toPlainObject() {
         return sortObjectKeys({
             ...this.envelope.toPlainObject(),
@@ -136,13 +160,55 @@ class ConfigItem {
     }
 }
 
+/**
+ * The config item a POST /config body describes. The body names a config and carries one vote; the document id and
+ * the transaction hash are the orchestrator's own and are not taken from it. The id comes from the store, and the hash
+ * is the one of the update transaction the orchestrator derived and saw succeed. createConfig sets the status and the
+ * blockchain flag from the votes and the changes
+ * @param {any} rawConfigEnvelope - the request body
+ * @returns {ConfigItem}
+ */
+function configItemFromRequest(rawConfigEnvelope) {
+    const configItem = new ConfigItem(rawConfigEnvelope)
+    configItem.id = null
+    configItem.txHash = null
+    return configItem
+}
+
+const signatureFields = ['pubkey', 'signature', 'nonce', 'rejected']
+
+/**
+ * A vote object may carry only the fields of a vote; anything else is refused before the nonce is used.
+ * @param {any} signature - signature object of a request
+ */
+function assertSignatureFields(signature) {
+    const isPlainObject = signature !== null && typeof signature === 'object'
+        && Object.getPrototypeOf(signature) === Object.prototype
+    if (!isPlainObject || Object.keys(signature).some(key => !signatureFields.includes(key)))
+        throw new ValidationError('Invalid signature object: only pubkey, signature, nonce and rejected are allowed')
+}
+
+/**
+ * The entry stored for a vote, built from the signature that was checked
+ * @param {Signature} signature - checked signature of the config envelope
+ * @returns {{pubkey: string, signature: string, nonce: number, rejected: boolean}}
+ */
+function toStoredSignature(signature) {
+    return {
+        pubkey: signature.pubkey,
+        signature: signature.signature,
+        nonce: signature.nonce,
+        rejected: signature.rejected === true
+    }
+}
+
 //submissions are serialised through this queue: two first proposals arriving together would both see no pending
 //config and both create one, leaving a second VOTING document for init() to pick up after a restart
 let __createQueue = Promise.resolve()
 
 /**
- * Burns the envelope-signature nonce of a signer. Signatures are handed to every node and to anonymous dashboard
- * subscribers, so each one is accepted exactly once: the signer's next signature must carry a higher nonce.
+ * Burns the envelope-signature nonce of a signer. Signatures are handed to every node, so each one is accepted
+ * exactly once: the signer's next signature must carry a higher nonce.
  * The caller has already range-checked the nonce, so this only compares it with the stored one.
  * @param {string} pubkey - signer public key
  * @param {number} nonce - nonce carried by the signature
@@ -153,20 +219,6 @@ async function consumeSignatureNonce(pubkey, nonce) {
     if (nonce <= lastNonce)
         throw new ValidationError('Signature nonce is outdated')
     await nonceProvider.updateSignatureNonce(pubkey, nonce)
-}
-
-/**
- * The public view of an envelope for anonymous subscribers: no cluster secret, no node urls and no signatures
- * (a leaked signature can be replayed onto another proposal with the same payload).
- * @param {ConfigItem} configItem - config item to publish
- * @returns {object|null}
- */
-function getAnonymousUpdate(configItem) {
-    const config = cleanupConfig(configItem?.toPlainObject())
-    if (!config)
-        return null
-    delete config.signatures
-    return config
 }
 
 const maxHistoryPageSize = 100
@@ -210,6 +262,7 @@ class ConfigManager {
             if (!__currentConfig.envelope.config.isValid) {
                 throw new Error(`Current config is invalid. ${__currentConfig.envelope.config.issuesString}`)
             }
+            reportSignatureMismatch(__currentConfig, null)
             for (const staleDoc of appliedDocs.slice(1)) {
                 const staleId = staleDoc.toPlainObject().id
                 logger.warn(`Found a superseded applied config ${staleId}; marking it replaced`)
@@ -218,10 +271,21 @@ class ConfigManager {
         }
         const pendingConfigDoc = await ConfigEnvelopeModel.findOne({status: {$in: [ConfigStatus.PENDING, ConfigStatus.VOTING]}}).exec()
         if (pendingConfigDoc) {
-            __pendingConfig = new ConfigItem(pendingConfigDoc.toPlainObject())
+            const rawPendingConfig = pendingConfigDoc.toPlainObject()
+            //the orchestrator stores a transaction hash only with the applied status: one on an open proposal came from a
+            //request, so the update transaction is derived instead of looked up by it
+            if (rawPendingConfig.txHash) {
+                logger.warn(`Ignoring the transaction hash stored on the ${rawPendingConfig.status} config ${rawPendingConfig.id}; its update transaction will be derived`)
+                rawPendingConfig.txHash = null
+            }
+            __pendingConfig = new ConfigItem(rawPendingConfig)
             if (!__pendingConfig.envelope.config.isValid) {
                 throw new Error(`Pending config is invalid. ${__pendingConfig.envelope.config.issuesString}`)
             }
+            //a voting proposal has no majority yet
+            reportSignatureMismatch(__pendingConfig, __pendingConfig.status === ConfigStatus.PENDING && __currentConfig
+                ? [...__currentConfig.envelope.config.nodes.keys()]
+                : null)
         }
         if (!__currentConfig && (!defaultNodes || defaultNodes.length < 1))
             throw new Error('Default nodes are not defined')
@@ -279,8 +343,9 @@ class ConfigManager {
 
         if (!rawConfigEnvelope.signatures || rawConfigEnvelope.signatures.length !== 1)
             throw new ValidationError('Invalid signatures object')
+        assertSignatureFields(rawConfigEnvelope.signatures[0])
 
-        const configItem = new ConfigItem(rawConfigEnvelope)
+        const configItem = configItemFromRequest(rawConfigEnvelope)
         const {config} = configItem.envelope
         if (!config.isValid)
             throw new ValidationError(`Invalid config. ${config.issuesString}`)
@@ -302,7 +367,7 @@ class ConfigManager {
             throw new ValidationError('Invalid signature')
         await consumeSignatureNonce(pubkey, nonce)
 
-        const {configToModify, signatureIndex} = getConfigToModify(configItem) || {}
+        const {configToModify, signatureIndex} = getConfigToModify(configItem, rawConfigEnvelope.id) || {}
         //a new signature cannot drop a PENDING update, a changed one can
         if (configToModify === __pendingConfig && configToModify.status === ConfigStatus.PENDING && signatureIndex >= 0
             && isRoundInFlight(configToModify, Date.now()))
@@ -311,13 +376,12 @@ class ConfigManager {
             const resultConfig = await updateConfig(
                 configToModify,
                 signatureIndex,
-                rawConfigEnvelope.signatures[0],
+                toStoredSignature(configItem.envelope.signatures[0]),
                 this.allNodePubkeys().length,
                 !__currentConfig
             )
             updateItems(this.allNodePubkeys())
             wakePendingConfigProcessing(this)
-            notificationProvider.notify({type: 'config-updated', data: getAnonymousUpdate(resultConfig)}, ChannelTypes.ANON)
             return
         }
 
@@ -363,7 +427,6 @@ class ConfigManager {
 
         updateItems(this.allNodePubkeys())
         wakePendingConfigProcessing(this)
-        notificationProvider.notify({type: 'config-created', data: getAnonymousUpdate(configItem)}, ChannelTypes.ANON)
 
     }
     /**
@@ -609,10 +672,9 @@ async function processPendingConfig(configManager, syncTimestamp) {
                     }
 
                     if (__pendingConfig.isBlockchainUpdate) { //if now txHash, than tx is not required for update, so just change status
-                        await waitForSuccessfulUpdate(__pendingConfig, __currentConfig, syncTimestamp)
-                        if (__pendingConfig.hasMoreTxns) { //if update failed, or there are more txns to be processed
+                        const landed = await confirmBlockchainUpdate(__pendingConfig, __currentConfig, syncTimestamp)
+                        if (!landed) //if update failed, or there are more txns to be processed
                             return //wait for next sync
-                        }
                     }
                     if (__currentConfig) {
                         //no multi-document transactions on a standalone mongod, so the pair is ordered instead: the new
@@ -620,7 +682,11 @@ async function processPendingConfig(configManager, syncTimestamp) {
                         //APPLIED documents, which init() repairs, rather than none at all
                         await ConfigEnvelopeModel.findByIdAndUpdate(
                             __pendingConfig.id,
-                            {status: ConfigStatus.APPLIED, txHash: __pendingConfig.txHash}
+                            {
+                                status: ConfigStatus.APPLIED,
+                                txHash: __pendingConfig.txHash,
+                                confirmedByNodeReports: !!__pendingConfig.confirmedByNodeReports
+                            }
                         ).exec()
                         await ConfigEnvelopeModel.findByIdAndUpdate(__currentConfig.id, {status: ConfigStatus.REPLACED}).exec()
                         __pendingConfig.status = ConfigStatus.APPLIED
@@ -632,8 +698,6 @@ async function processPendingConfig(configManager, syncTimestamp) {
             }
         }
         updateItems(configManager.allNodePubkeys())
-        if (__currentConfig)
-            notificationProvider.notify({type: 'update', data: getAnonymousUpdate(__currentConfig)}, ChannelTypes.ANON)
     } catch (err) {
         logger.error({err}, 'Error while processing pending config')
     } finally {
@@ -667,27 +731,49 @@ async function waitForSuccessfulUpdate(__pendingConfig, __currentConfig, syncTim
 
     //Transaction hash not found, generate and poll
     const accountSequence = await getAccountSequence(__currentConfig.envelope.config)
+    //the nodes read the account at the tick, so a read after the landing is one sequence ahead of the one the landed
+    //transaction was built from
+    const previousSequence = getPreviousSequence(accountSequence)
 
     for (let i = 0; i < maxSubmitAttempts; i++) {
-        const {hash, maxTime, hasMoreTxns} = await getUpdateTxHash(
+        const derive = sequence => getUpdateTxHash(
             __currentConfig.envelope.config,
             __pendingConfig.envelope.config,
-            accountSequence,
+            sequence,
             __pendingConfig.envelope.timestamp,
             syncTimestamp,
             i
-        ) || {}
+        )
+        const current = await derive(accountSequence) || {}
 
-        if (!hash) { //if no hash and no error, than no changes to apply
+        if (!current.hash) { //if no hash and no error, than no changes to apply
             __pendingConfig.hasMoreTxns = false
             return //No changes to apply
         }
 
-        __pendingConfig.hasMoreTxns = hasMoreTxns
+        const derivations = [current]
+        if (previousSequence !== null) {
+            try {
+                const previous = await derive(previousSequence)
+                if (previous?.hash && previous.hash !== current.hash)
+                    derivations.push(previous)
+            } catch (err) {
+                logger.warn({err}, 'The update could not be derived from the previous sequence')
+            }
+        }
 
-        if (await pollForTransactionSuccess(hash, maxTime, __currentConfig.envelope.config.network)) {
-            logger.info(`Success update. Tx hash: ${hash}, hasMoreTxns: ${hasMoreTxns}`)
-            __pendingConfig.txHash = [(__pendingConfig.txHash || ''), hash].join(',').replace(/(^,)|(,$)/g, '')
+        const maxTime = Math.max(...derivations.map(item => item.maxTime))
+        const foundHash = await pollForAnySuccess(derivations.map(item => item.hash), maxTime, __currentConfig.envelope.config.network)
+        if (foundHash) {
+            const {hasMoreTxns, isRestore} = derivations.find(item => item.hash === foundHash)
+            //only a landed transaction decides what follows: a restore is a step like a transaction with more to follow,
+            //so the update stays pending and the next tick derives its call, as the nodes do. When no attempt lands,
+            //the flag and the hashes stay as they were and the next pass derives again
+            __pendingConfig.hasMoreTxns = !!(hasMoreTxns || isRestore)
+            logger.info(`Success update. Tx hash: ${foundHash}, hasMoreTxns: ${hasMoreTxns}`)
+            if (isRestore)
+                logger.info('Restore landed; the update is derived again at the next tick')
+            __pendingConfig.txHash = [(__pendingConfig.txHash || ''), foundHash].join(',').replace(/(^,)|(,$)/g, '')
             return
         }
     }
@@ -695,26 +781,112 @@ async function waitForSuccessfulUpdate(__pendingConfig, __currentConfig, syncTim
     throw new Error('Failed to get successful update')
 }
 
-async function pollForTransactionSuccess(hash, maxTime, network) {
-    while (maxTime + 1 >= Date.now() / 1000) {
-        const txResponse = await getUpdateTx(hash, network)
-        if (txResponse?.status === 'SUCCESS') {
-            return true
-        } else if (txResponse?.status === 'FAILED') {
-            throw new Error(`Failed to get successful update. Tx failed. Hash: ${hash}.`)
-        }
-        await new Promise(resolve => setTimeout(resolve, 500))
+/**
+ * @param {string|number|bigint} sequence - the account sequence as read
+ * @returns {string|null} the sequence before it, or null when it is not a positive integer
+ */
+function getPreviousSequence(sequence) {
+    try {
+        const previous = BigInt(sequence) - 1n
+        return previous >= 0n ? previous.toString() : null
+    } catch {
+        return null
     }
+}
+
+/**
+ * Looks each hash up at least once, also when maxTime has passed, then every 500 ms while maxTime allows
+ * @param {string[]} hashes - the hashes to look for
+ * @param {number} maxTime - the latest time, in seconds, the transaction could land
+ * @param {string} network - network of the config
+ * @returns {Promise<string|null>} the hash that landed, or null
+ */
+async function pollForAnySuccess(hashes, maxTime, network) {
+    const lookUp = async () => {
+        for (const hash of hashes) {
+            const txResponse = await getUpdateTx(hash, network)
+            if (txResponse?.status === 'SUCCESS')
+                return hash
+            if (txResponse?.status === 'FAILED')
+                throw new Error(`Failed to get successful update. Tx failed. Hash: ${hash}.`)
+        }
+        return null
+    }
+    let found = await lookUp()
+    while (maxTime + 1 >= Date.now() / 1000) {
+        if (found)
+            return found
+        await new Promise(resolve => setTimeout(resolve, 500))
+        found = await lookUp()
+    }
+    return found
+}
+
+/**
+ * True when a majority of the nodes of the current config report the pending config's hash as the one they run, in
+ * statistics received after the switch time
+ * @param {ConfigItem} pending - the pending config
+ * @param {ConfigItem} current - the current config
+ * @returns {boolean}
+ */
+function isConfirmedByNodeReports(pending, current) {
+    const reports = container.statisticsManager?.getConfigHashReports()
+    if (!reports)
+        return false
+    const hash = pending.envelope.config.getHash()
+    const pubkeys = [...current.envelope.config.nodes.keys()]
+    const count = pubkeys.filter(pubkey => {
+        const report = reports.get(pubkey)
+        return report && report.currentConfigHash === hash && report.receivedAt > pending.envelope.timestamp
+    }).length
+    return count >= getMajority(pubkeys.length)
+}
+
+/**
+ * Tells whether the update landed in full: a hash found for it, or a majority of the nodes reporting the new config
+ * @param {ConfigItem} pending - the pending config
+ * @param {ConfigItem} current - the current config
+ * @param {number} syncTimestamp - the tick of the pass
+ * @returns {Promise<boolean>}
+ */
+async function confirmBlockchainUpdate(pending, current, syncTimestamp) {
+    let failure = null
+    try {
+        await waitForSuccessfulUpdate(pending, current, syncTimestamp)
+        if (!pending.hasMoreTxns)
+            return true
+    } catch (err) {
+        failure = err
+    }
+    if (isConfirmedByNodeReports(pending, current)) {
+        pending.hasMoreTxns = false
+        pending.confirmedByNodeReports = true
+        logger.info(`Update confirmed by node reports. Id: ${pending.id}, hash: ${pending.envelope.config.getHash()}`)
+        return true
+    }
+    if (failure)
+        throw failure
     return false
 }
 
 /**
- * @param {ConfigItem} configItem
+ * Tells a vote from a new proposal. A request that names the config it votes on is a vote on that config, which must
+ * still be the current config or the open proposal and must carry its content; it never opens a proposal. A request
+ * that names none is a vote when its config and timestamp equal those of the current config or the open proposal
+ * @param {ConfigItem} configItem - the config item the request describes
+ * @param {string} [votedId] - id of the config the request votes on, as GET /config returned it
  * @returns {{configToModify: ConfigItem, signatureIndex: number}}
  */
-function getConfigToModify(configItem) {
+function getConfigToModify(configItem, votedId) {
     const {envelope} = configItem
     const signature = envelope.signatures[0]
+    if (votedId !== undefined && votedId !== null) {
+        const named = [__currentConfig, __pendingConfig].find(item => item && item.id === votedId)
+        if (!named)
+            throw new ValidationError('This config is no longer open for votes. Reload the page.')
+        if (!named.envelope.isPayloadEqual(envelope))
+            throw new ValidationError('The posted config does not match the config this id names. Reload the page.')
+    }
     let configToModify = null
     if (__currentConfig && __currentConfig.envelope.isPayloadEqual(configItem.envelope)) {
         if (signature.rejected)
@@ -730,8 +902,13 @@ function getConfigToModify(configItem) {
         return null
 
     const signatureIndex = configToModify.envelope.signatures.findIndex(s => s.pubkey === signature.pubkey)
-    if (signatureIndex >= 0 && ![ConfigStatus.VOTING, ConfigStatus.PENDING].includes(configToModify.status))
+    if (signatureIndex >= 0 && ![ConfigStatus.VOTING, ConfigStatus.PENDING].includes(configToModify.status)) {
+        //an operator who rejected the applied config can still approve it
+        const rejectedBefore = configToModify.envelope.signatures[signatureIndex].rejected
+        if (configToModify === __currentConfig && rejectedBefore && !signature.rejected)
+            return {configToModify, signatureIndex}
         throw new ValidationError('Signature cannot be modified for this config in status ' + configToModify.status)
+    }
     return {configToModify, signatureIndex}
 }
 

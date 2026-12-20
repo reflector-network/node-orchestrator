@@ -1,4 +1,5 @@
 const logger = require('../logger')
+const {redactString, redactKeyTail, dropTrailingSeed} = require('../logger-cleanup')
 
 class HttpError extends Error {
     constructor(message) {
@@ -88,6 +89,27 @@ function gatewayTimeout(message = null) {
 
 //a node's own refusal is relayed to the operator, cut to a length that cannot flood the answer or the log
 const maxPeerErrorLength = 512
+const cutMark = ' [cut]'
+
+function cutWindow(text) {
+    const window = text.substring(0, maxPeerErrorLength * 2)
+    return text.length > window.length ? dropTrailingSeed(window) : window
+}
+
+/**
+ * @param {any} value - text a node sent
+ * @returns {string} the text as a string; one longer than maxPeerErrorLength is cut to that length and ends with a mark.
+ * A text that is already cut is returned as it is
+ */
+function cutPeerText(value) {
+    const text = String(value)
+    if (text.length <= maxPeerErrorLength)
+        return text
+    if (text.length <= maxPeerErrorLength + cutMark.length && text.endsWith(cutMark))
+        return text
+    //redacted before the cut, so a secret across the cut point is not left in half
+    return redactKeyTail(redactString(cutWindow(text)).substring(0, maxPeerErrorLength)) + cutMark
+}
 
 /**
  * Maps a failed request relayed to a node onto the answer that says what went wrong, using the flags ChannelBase sets
@@ -98,13 +120,15 @@ const maxPeerErrorLength = 512
 function fromRelayError(error) {
     let relayed = null
     if (error.isPeerError)
-        relayed = badGateway('Node refused the request: ' + String(error.message).substring(0, maxPeerErrorLength))
+        relayed = badGateway('Node refused the request: ' + cutPeerText(error.message))
     else if (error.timeout)
         relayed = gatewayTimeout('Node did not answer in time')
     else if (error.connectionClosed)
         relayed = badGateway('Node connection closed before it answered')
     else if (error.notConnected)
         relayed = serviceUnavailable('Node is not connected')
+    else if (error.overLimit)
+        relayed = serviceUnavailable('Node is not reading its connection')
     if (relayed)
         relayed.isRelayError = true
     return relayed
@@ -124,6 +148,8 @@ function notImplemented() {
 }
 
 module.exports = {
+    maxPeerErrorLength,
+    cutPeerText,
     HttpError,
     handleSystemError,
     genericError,
